@@ -18,8 +18,14 @@ from quantem.diffraction.lattices import (
 from quantem.diffraction.multislice import circular_window
 from quantem.diffraction.padf import (
     PairAngleDistributionFunction,
+    _bright_field_radius,
+    _cluster_body_power_beam,
+    _cluster_body_power_sphere,
+    _cluster_power_beam,
     _cluster_power_sphere,
     _solve_sphere,
+    descan_origins,
+    detector_clusters,
     order_parameter,
     pair_vector_marks,
 )
@@ -44,15 +50,14 @@ def triangular():
     return intensity, info[0]["positions_ang"]
 
 
-def _padf(intensity, origin):
+def _padf(intensity, origin, **kwargs):
     dq = 1 / (N_PX * PIXEL)
     ds = Dataset2d.from_array(intensity, sampling=(dq, dq), units=["A^-1", "A^-1"])
     return PairAngleDistributionFunction(
         ds,
         origin=origin,
         fq=lambda q: np.maximum(gaussian_form_factor(q, SIGMA), 1e-3),
-        k_min=0.1,
-        k_max=1.48,
+        **({"k_min": 0.1, "k_max": 1.48} | kwargs),
     )
 
 
@@ -77,31 +82,56 @@ def test_sphere_solve_recovers_invariants_without_folding():
         assert err < 1e-10, f"wavelength {wavelength}: error {err:.1e}"
 
 
-def test_cluster_power_sphere_matches_addition_theorem():
+def test_cluster_power_matches_pair_vector_sums():
     """The cluster power, which counts each pair once and evaluates repeated pair
     vectors of a lattice once, equals the double sum over all pair vectors of their
-    radial bin weights times (2l + 1) / (4 pi) P_l(cos of the angle between them)."""
+    radial bin weights times (2l + 1) / (4 pi) P_l(cos of the angle between them),
+    or exp(i n (phi - phi')) for the projected positions. The parts of the double
+    sum whose two pair vectors share two, one or no atoms are the two-, three- and
+    four-body terms of model_body_terms."""
     rng = np.random.default_rng(0)
     rotation = np.linalg.qr(rng.normal(size=(3, 3)))[0]
     grid = np.stack(np.meshgrid(*[np.arange(3.0)] * 3, indexing="ij"), -1).reshape(-1, 3)
     clusters = [1.7 * grid @ rotation.T, rng.uniform(-3, 3, size=(20, 3))]
-    r, ls = np.arange(0, 5.0, 0.1), np.arange(2, 13, 2)
-    shell = np.maximum(r, 0.05) ** 2 * 0.1
-    expected = np.zeros((ls.size, r.size, r.size))
-    for pos in clusters:
-        d = (pos[None, :, :] - pos[:, None, :]).reshape(-1, 3)
-        dist = np.linalg.norm(d, axis=1)
-        d, dist = d[(dist > 0) & (dist < r[-1])], dist[(dist > 0) & (dist < r[-1])]
-        i0 = np.floor(dist / 0.1).astype(int)
-        f = dist / 0.1 - i0
-        W = np.zeros((r.size, dist.size))
-        W[i0, np.arange(dist.size)] = (1 - f) / shell[i0]
-        W[i0 + 1, np.arange(dist.size)] += f / shell[i0 + 1]
-        cos = (d / dist[:, None]) @ (d / dist[:, None]).T
-        for k, ell in enumerate(ls):
-            expected[k] += (2 * ell + 1) / (4 * np.pi) * W @ eval_legendre(ell, cos) @ W.T
-    H = _cluster_power_sphere(clusters, r, ls, memory=0, block=16).numpy()
-    assert np.abs(H - expected).max() < 1e-10 * np.abs(expected).max()
+    r = np.arange(0, 5.0, 0.1)
+    for model, orders in (("sphere", np.arange(2, 13, 2)), ("beam", np.arange(1, 9))):
+        dim = 3 if model == "sphere" else 2
+        bin_size = np.maximum(r, 0.05) ** (dim - 1) * 0.1 * (1.0 if dim == 3 else 2 * np.pi)
+        expected = np.zeros((3, orders.size, r.size, r.size), dtype=complex)  # 2-, 3-, 4-body
+        for pos in clusters:
+            n = len(pos)
+            a, b = np.divmod(np.arange(n * n), n)
+            d = (pos[None, :, :dim] - pos[:, None, :dim]).reshape(-1, dim)
+            dist = np.linalg.norm(d, axis=1)
+            keep = (dist > 0) & (dist < r[-1])
+            a, b, d, dist = a[keep], b[keep], d[keep], dist[keep]
+            i0 = np.floor(dist / 0.1).astype(int)
+            f = dist / 0.1 - i0
+            W = np.zeros((r.size, dist.size))
+            W[i0, np.arange(dist.size)] = (1 - f) / bin_size[i0]
+            W[i0 + 1, np.arange(dist.size)] += f / bin_size[i0 + 1]
+            shared = sum(np.equal.outer(x, y).astype(int) for x in (a, b) for y in (a, b))
+            if model == "sphere":
+                cos = (d / dist[:, None]) @ (d / dist[:, None]).T
+                angular = [(2 * ell + 1) / (4 * np.pi) * eval_legendre(ell, cos) for ell in orders]
+            else:
+                dphi = np.subtract.outer(*[np.arctan2(d[:, 0], d[:, 1])] * 2)
+                angular = [np.exp(1j * m * dphi) for m in orders]
+            for k, A in enumerate(angular):
+                for part, atoms in enumerate((2, 1, 0)):
+                    expected[part, k] += W @ (A * (shared == atoms)) @ W.T
+        if model == "sphere":
+            power = _cluster_power_sphere(clusters, r, orders, memory=0, block=16)
+            body = _cluster_body_power_sphere(clusters, r, orders)
+        else:
+            power = _cluster_power_beam(clusters, r, orders, memory=0)
+            body = _cluster_body_power_beam(clusters, r, orders)
+        scale = np.abs(expected).sum(0).max()
+        names = ("cluster power", "two-body", "three-body", "four-body", "body total")
+        for name, H, E in zip(
+            names, (power, *body), (expected.sum(0), *expected, expected.sum(0))
+        ):
+            assert np.abs(H.numpy() - E).max() < 1e-10 * scale, (model, name)
 
 
 def test_beam_correlation_and_patterson_of_lattice(triangular, recwarn):
@@ -141,15 +171,26 @@ def test_beam_correlation_and_patterson_of_lattice(triangular, recwarn):
 
 
 def test_miscentered_pattern_warns(triangular):
-    """A pattern transformed about a point 2 px off its center has an n = 1 mean harmonic."""
+    """A pattern transformed about a point 2 px off its center has an n = 1 mean
+    harmonic, also with no lower taper, and odd harmonics, which the centered
+    kinematic pattern lacks. Tapers longer than the window, which leave no flat
+    part, multiply where they overlap, so the window stays below the product of
+    the two ramps at mid-window (0.56), and the moments are still normalized."""
     intensity, _ = triangular
-    with pytest.warns(UserWarning, match="n = 1 harmonic"):
-        _padf(intensity, (N_PX // 2 + 2, N_PX // 2))
+    for taper in ((0.1, 0.25), (0.0, 0.0)):
+        with pytest.warns(UserWarning, match="n = 1 harmonic"):
+            off = _padf(intensity, (N_PX // 2 + 2, N_PX // 2), taper=taper)
+    center = (N_PX // 2, N_PX // 2)
+    odd = [p.odd_fraction() for p in (_padf(intensity, center), off)]
+    assert odd[0] < 1e-6 and odd[1] > 0.1, odd
+    narrow = _padf(intensity, center, k_min=0.4, k_max=0.6, taper=(0.15, 0.15))
+    assert np.isfinite(narrow.second_moment).all() and narrow.window.max() < 0.6
 
 
 def test_probe_patterns_bright_field_and_kinematic_limit():
     """The bright-field disk of multislice patterns of a nanocrystalline film is
-    measured at its radius alpha / lambda, and single scattering by this thin
+    measured at its radius alpha / lambda, also when its edge is the last radial
+    bin, and single scattering by this thin
     film matches multislice outside the disk. Under plane-wave illumination,
     single scattering by a Mo-S film equals the sum over atoms with their own
     scattering factors, each at its own depth on the Ewald sphere."""
@@ -159,6 +200,8 @@ def test_probe_patterns_bright_field_and_kinematic_limit():
     expected = 10e-3 / electron_wavelength_angstrom(200e3)
     dq, n = ds.sampling[-1], ds.shape[-1]
     assert abs(padf.bright_field_radius - expected) < 0.5 * dq
+    edge = _bright_field_radius(np.arange(10.0), np.r_[np.full(9, 10.0), 1.0])
+    assert abs(edge - 8.5) < 1e-12, edge
 
     kinematic = probe_patterns(film, 4, 10.0, q_max=1.0, kinematic=True).array
     q = np.hypot(*np.meshgrid(np.arange(n) - n // 2, np.arange(n) - n // 2, indexing="ij")) * dq
@@ -198,7 +241,12 @@ def test_probe_patterns_bright_field_and_kinematic_limit():
 def test_split_counts_removes_shot_noise_bias():
     """Poisson noise on a flat pattern biases the second moment at k = k'; the
     cross moment of two random halves of the counts does not. A memory budget
-    of a few patterns per chunk gives the same moments."""
+    of a few patterns per chunk gives the same moments. When each electron
+    gives 2 counts on its pixel and 1 on a neighbor (charge sharing), the halves
+    still share electrons; detector_clusters measures 3 counts per electron, and
+    the noise-only patterns redrawn with its events remove the bias, which is
+    then all of the measured fluctuation. Electrons that land next to each other
+    count as one event, so a few percent too much is removed."""
     counts = np.random.default_rng(0).poisson(20.0, size=(200, 1, 48, 48)).astype(np.float32)
     ds = Dataset4dstem.from_array(
         counts, origin=(0, 0, -24, -24), sampling=(1, 1, 1, 1), units=["pixels"] * 4
@@ -214,13 +262,55 @@ def test_split_counts_removes_shot_noise_bias():
     ).second_moment
     assert np.abs(chunked - S[1]).max() < 1e-12 * np.abs(S[1]).max()
 
+    rng = np.random.default_rng(1)
+    electrons = rng.poisson(0.005, size=(400, 48, 48))
+    k, r, c = (np.repeat(x, electrons[np.nonzero(electrons)]) for x in np.nonzero(electrons))
+    shared = np.zeros((400, 48, 48))
+    np.add.at(shared, (k, r, c), 2)
+    step = np.array([(0, 1), (0, -1), (1, 0), (-1, 0)])[rng.integers(0, 4, k.size)]
+    r, c = r + step[:, 0], c + step[:, 1]
+    on = (r >= 0) & (r < 48) & (c >= 0) & (c < 48)
+    np.add.at(shared, (k[on], r[on], c[on]), 1)
+    ds = Dataset4dstem.from_array(
+        shared[:, None], origin=(0, 0, -24, -24), sampling=(1, 1, 1, 1), units=["pixels"] * 4
+    )
+    clusters = detector_clusters(ds)
+    assert abs(clusters.counts_per_electron - 3) < 0.2, clusters.counts_per_electron
+    split, corrected = (
+        PairAngleDistributionFunction(
+            ds, k_min=4, k_max=20, n_phi=90, split_counts=True, detector_clusters=x
+        )
+        for x in (None, clusters)
+    )
+    bias = [
+        np.diagonal(p._part("fluctuation")[1:], axis1=1, axis2=2).real.mean()
+        for p in (split, corrected)
+    ]
+    assert bias[0] > 0 and abs(bias[1]) < 0.25 * bias[0], bias
+    assert 0.9 < corrected.detector_bias_fraction < 1.15, corrected.detector_bias_fraction
+
+
+def test_descan_origins():
+    """The direct beam moves on a plane over the scan; the fit finds it to a few
+    hundredths of a pixel, also when two patterns have a brighter hot pixel."""
+    rng = np.random.default_rng(0)
+    yy, xx = np.mgrid[:8, :8]
+    beam = np.stack([14.3 + 0.35 * yy - 0.1 * xx, 16.1 - 0.25 * yy + 0.2 * xx], -1)
+    r, c = np.mgrid[:32, :32]
+    distance2 = (r - beam[..., :1, None]) ** 2 + (c - beam[..., 1:, None]) ** 2
+    patterns = rng.poisson(200 * np.exp(-distance2 / 1.28) + 0.05).astype(float)
+    patterns[0, 3, 2, 2] = patterns[5, 5, 28, 3] = 1000
+    error = np.abs(descan_origins(patterns) - beam).max()
+    assert error < 0.05, error
+
 
 def test_order_parameter_removes_noise_bias():
     """Eight groups share a distinct map and a self map, each group with noise
     three times the distinct amplitude. The distinct fraction of their average
     is biased toward 1 by the noise; order_parameter recovers the true value
     inside its confidence interval. Points with a pair vector shorter than 2 A
-    hold 100 times more noise and are left out."""
+    hold 100 times more noise and are left out. Groups of noise alone have no
+    significant angular variance, so Omega is not measurable (nan)."""
     rng = np.random.default_rng(0)
     r, theta = np.arange(0, 4.05, 0.1), np.arange(0, 181.0)
     shape = (r.size, r.size, theta.size)
@@ -251,33 +341,53 @@ def test_order_parameter_removes_noise_bias():
     assert abs(omega.value - truth) < 0.02, (omega.value, truth)
     assert naive > truth + 0.1, (naive, truth)
 
+    noise_only = order_parameter(noise, 0.1 * rng.normal(size=noise.shape), r, theta, (2.0, 4.0))
+    assert np.isnan(noise_only.value) and np.isnan(noise_only.profile).all(), noise_only
+
 
 def test_self_term_removal(triangular):
-    """Theta leaves out the correlation of each pair vector with itself at 0 deg
-    on r = r', which Theta_self holds, in both rotation models, and the fitted
-    amplitude peaks at the bond length. A single pattern has no fluctuation
-    part, so the sphere model uses the total second moment. The projected pair distribution of the mean
-    pattern, which holds that two-body information instead, matches the atom
-    positions (one projection has no 3D pair distribution), and its first
-    neighbor shell holds the bond length and stops short of the next shell."""
+    """Theta leaves out the correlation of each pair vector with itself near
+    0 deg on r = r', which Theta_self holds, in both rotation models and in the
+    Martin PADF, and the fitted amplitude peaks at the bond length. For the
+    sphere model the fitted self term of the atom positions is their exact
+    two-body term, and without self-term removal the model is the sum of its
+    two-, three- and four-body terms. A single pattern has no fluctuation part,
+    so the sphere model uses the total second moment. The projected pair
+    distribution of the mean pattern, which holds that two-body information
+    instead, matches the atom positions (one projection has no 3D pair
+    distribution), and its first neighbor shell holds the bond length and stops
+    short of the next shell."""
     intensity, positions = triangular
+    cluster = [np.c_[positions, np.zeros(len(positions))]]
     padf = _padf(intensity, (N_PX // 2, N_PX // 2))
     with pytest.raises(ValueError, match="more than one pattern"):
         padf.correlation("sphere", part="fluctuation")
-    for model in ("beam", "sphere"):
-        _, T = padf.correlation(model, r_max=4.0)
+    for model, method in (("beam", "moments"), ("sphere", "moments"), ("sphere", "martin")):
+        case = f"{model}, {method}"
+        _, T = padf.correlation(model, method=method, r_max=4.0, remove_self=True)
         i = int(np.argmin(np.abs(padf.r - BOND)))
-        spike = [abs(V[i, i, 0]) / np.abs(V[i, i, 30:150]).max() for V in (T + padf.Theta_self, T)]
-        assert spike[0] > 0.9 and spike[1] < 0.4, (model, spike)
+        small = padf.theta_deg <= 15
+        spike = [
+            np.abs(V[i, i, small]).max() / np.abs(V[i, i, 30:150]).max()
+            for V in (T + padf.Theta_self, T)
+        ]
+        assert spike[1] < 0.4 * spike[0], (case, spike)
         u, h = padf.self_amplitude
-        assert abs(u[np.argmax(h.sum(0))] - BOND) <= 0.1, model
-        if model == "beam":
+        assert abs(u[np.argmax(h.sum(0))] - BOND) <= 0.1, case
+        if model == "sphere":
+            M_self = padf.model_correlation(cluster, return_self=True)[1]
+            two_body = padf.model_body_terms(cluster).two_body
+            assert np.corrcoef(M_self[i, i], two_body[i, i])[0, 1] > 0.99, case
+        else:
             g2 = padf.pair_distribution()
-            g2_model = padf.model_pair_distribution([np.c_[positions, np.zeros(len(positions))]])
+            g2_model = padf.model_pair_distribution(cluster)
             inside = padf.r > 1.0
             assert np.corrcoef(g2[inside], g2_model[inside])[0, 1] > 0.98
             lo, hi = padf.neighbor_shell(g2=g2)
             assert lo < BOND < hi < 0.5 * (1 + np.sqrt(3)) * BOND, (lo, hi)
+    padf.correlation("sphere", method="martin", r_max=4.0, remove_self=False)
+    M, terms = padf.model_correlation(cluster), padf.model_body_terms(cluster)
+    assert np.abs(sum(terms[:3]) - M).max() < 1e-10 * np.abs(M).max()
 
 
 def test_martin_method():
