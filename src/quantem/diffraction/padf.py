@@ -858,6 +858,8 @@ class PairAngleDistributionFunction:
         dr = r[1] - r[0]
         rs = r <= (r[-1] if r_max_display is None else r_max_display)
         interior = (theta % 180 > 15) & (theta % 180 < 165)
+        rp = "r'" if power == 1 else rf"r'^{{{power:g}}}"  # radial display weight
+        rrp = "r r'" if power == 1 else rf"(r r')^{{{power:g}}}"
         theta_max = theta[-1]
 
         fig, axs = plt.subplots(
@@ -878,16 +880,16 @@ class PairAngleDistributionFunction:
                 w = r[inside] ** (2 * power) * dr
                 m = np.tensordot(w, vol[inside], axes=(0, 0))[rs] * (r[rs] ** power)[:, None]
                 xlabel = f"r' (Å), r from {shell[0]:.2f} to {shell[1]:.2f} Å"
-                label = rf"$\int \Theta \, r^{{{2 * power:g}}} dr \cdot r'^{{{power:g}}}$"
+                label = rf"$\int \Theta \, r^{{{2 * power:g}}} dr \cdot {rp}$"
             elif r0 is not None:
                 i0 = int(np.argmin(np.abs(r - r0)))
                 m = vol[i0][rs] * ((r[i0] * r[rs]) ** power)[:, None]
                 xlabel = f"r' (Å), r = {r[i0]:.2f} Å"
-                label = rf"$\Theta \cdot (r r')^{{{power:g}}}$"
+                label = rf"$\Theta \cdot {rrp}$"
             else:
                 m = np.einsum("iik->ik", vol)[rs] * (r[rs] ** (2 * power))[:, None]
                 xlabel = "r = r' (Å)"
-                label = rf"$\Theta \cdot (r r')^{{{power:g}}}$"
+                label = rf"$\Theta \cdot {rrp}$"
             if subtract:
                 m = m - np.median(m[:, interior], axis=1, keepdims=True)
             vmax = np.abs(m[:, interior]).max()
@@ -907,7 +909,7 @@ class PairAngleDistributionFunction:
                     )
                 )
             ax.set_xlim(r[rs][0], r[rs][-1])
-            ax.set_ylabel(r"$\Delta\phi$ (deg)" if beam else r"$\theta$ (deg)")
+            ax.set_ylabel(r"$\Delta\phi$ (deg)" if beam else r"angle $\phi$ (deg)")
             ax.set_ylim(0, theta_max)
             ax.set_yticks(np.arange(0, theta_max + 1, 30 if theta_max <= 180 else 60))
             fig.colorbar(im, ax=ax, label=label)

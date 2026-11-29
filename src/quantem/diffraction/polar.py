@@ -1013,9 +1013,14 @@ class PairDistributionFunction(AutoSerialize):
         rmax: float | None = None,
         figsize: tuple[float, float] = (6, 4),
         returnfigs: bool = False,
+        shells: Iterable[float] | None = None,
+        shells_label: str | None = None,
     ):
         """
         Convenience plotting dispatcher.
+
+        shells, shells_label : neighbor distances (Å) drawn as dashed lines, and
+            their legend label, on the real-space plots ("reduced_pdf", "pdf").
 
         Examples
         --------
@@ -1035,8 +1040,19 @@ class PairDistributionFunction(AutoSerialize):
         for name in which:
             if name not in mapping:
                 raise ValueError(f"Unknown plot '{name}'. Options: {tuple(mapping)}")
+            extra = (
+                {"shells": shells, "shells_label": shells_label}
+                if name in ("reduced_pdf", "pdf")
+                else {}
+            )
             fig = mapping[name](
-                qmin=qmin, qmax=qmax, rmin=rmin, rmax=rmax, figsize=figsize, returnfig=returnfigs
+                qmin=qmin,
+                qmax=qmax,
+                rmin=rmin,
+                rmax=rmax,
+                figsize=figsize,
+                returnfig=returnfigs,
+                **extra,
             )
             if returnfigs:
                 figs.append(fig)
@@ -1166,9 +1182,12 @@ class PairDistributionFunction(AutoSerialize):
         padding_frac: float = 0.1,
         figsize: tuple[float, float] = (8, 4),
         returnfig: bool = False,
+        shells: Iterable[float] | None = None,
+        shells_label: str | None = None,
     ):
         """
-        Plotting reduced PDF g(r).
+        Plotting reduced PDF G(r), with optional neighbor distances (Å) as dashed
+        lines labeled shells_label.
         """
         if self._reduced_pdf is None:
             raise RuntimeError(
@@ -1199,6 +1218,7 @@ class PairDistributionFunction(AutoSerialize):
         ax.set_xlabel("Radial Distance r (Å)")
         ax.set_ylabel("Reduced Pair Distribution Function G(r)")
         ax.set_ylim(y_min - pad, y_max + pad)
+        _draw_shells(ax, shells, shells_label)
         plt.tight_layout()
 
         if returnfig:
@@ -1215,9 +1235,12 @@ class PairDistributionFunction(AutoSerialize):
         padding_frac: float = 0.1,
         figsize: tuple[float, float] = (8, 4),
         returnfig: bool = False,
+        shells: Iterable[float] | None = None,
+        shells_label: str | None = None,
     ):
         """
-        Plotting pair distribution function g(r).
+        Plotting pair distribution function g(r), with optional neighbor
+        distances (Å) as dashed lines labeled shells_label.
         """
         if self._reduced_pdf is None or self._pdf is None:
             raise RuntimeError(
@@ -1247,6 +1270,7 @@ class PairDistributionFunction(AutoSerialize):
         ax.set_xlabel("Radial Distance r (Å)")
         ax.set_ylabel("Pair Distribution Function g(r)")
         ax.set_ylim(y_min - pad, y_max + pad)
+        _draw_shells(ax, shells, shells_label)
         plt.tight_layout()
 
         if returnfig:
@@ -1412,6 +1436,17 @@ class PairDistributionFunction(AutoSerialize):
         if not np.any(m):
             raise ValueError("Requested plot range contains no data.")
         return x[m], y[m]
+
+
+def _draw_shells(ax, shells, label):
+    """Dashed vertical lines at the neighbor distances (Å) inside the plotted r range."""
+    if shells is None:
+        return
+    lo, hi = ax.get_xlim()
+    for k, r in enumerate(s for s in shells if lo <= s <= hi):
+        ax.axvline(r, color="gray", linestyle="--", linewidth=1, label=label if k == 0 else None)
+    if label is not None:
+        ax.legend()
 
 
 def _levenberg_marquardt(residual, theta, data, weights, max_iter: int = 200, tol: float = 1e-9):
