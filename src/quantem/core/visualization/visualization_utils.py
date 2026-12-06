@@ -694,7 +694,7 @@ def color_wheel(
     n: int = 256,
     saturation: float = 1.0,
     repeat: int = 1,
-    colorslist: list | None = None,
+    color_list: list | None = None,
     gamma: float = 1.0,
     mode: str = "hsv",
 ) -> np.ndarray:
@@ -717,8 +717,8 @@ def color_wheel(
         Saturation of the hues, from 0 (gray) to 1 (full color). In the
         perceptual mode it is the chroma_boost of array_to_rgba.
     repeat : int, default=1
-        Number of times the hues (or `colorslist`) go round the wheel.
-    colorslist : list, optional
+        Number of times the hues (or `color_list`) go round the wheel.
+    color_list : list, optional
         Colors placed evenly around the wheel, as matplotlib color names, hex
         strings or RGB tuples (0-1 or 0-255). The last color is joined back to
         the first, so the wheel has no seam; a list that already ends with its
@@ -730,7 +730,7 @@ def color_wheel(
     mode : {"hsv", "perceptual"}, default="hsv"
         "hsv" uses HSV hues. "perceptual" uses array_to_rgba, so the wheel is
         an exact legend for show_2d of a complex image, where the angle is
-        np.angle of the value. Cannot be combined with `colorslist`.
+        np.angle of the value. Cannot be combined with `color_list`.
 
     Returns
     -------
@@ -739,9 +739,9 @@ def color_wheel(
     """
     if mode not in ("hsv", "perceptual"):
         raise ValueError(f"mode must be 'hsv' or 'perceptual', got {mode!r}")
-    if mode == "perceptual" and colorslist is not None:
+    if mode == "perceptual" and color_list is not None:
         raise ValueError(
-            "colorslist sets its own colors; it cannot be used with mode='perceptual'"
+            "color_list sets its own colors; it cannot be used with mode='perceptual'"
         )
 
     y, x = np.mgrid[-1 : 1 : n * 1j, -1 : 1 : n * 1j]
@@ -754,12 +754,12 @@ def color_wheel(
     if mode == "perceptual":
         wrapped = np.angle(np.exp(1j * repeat * angle))
         rgb = array_to_rgba(value, wrapped, chroma_boost=saturation)[..., :3]
-    elif colorslist is None:
+    elif color_list is None:
         hsv = np.stack([hue, np.full_like(hue, saturation), value], axis=-1)
         rgb = colors.hsv_to_rgb(hsv)
     else:
         cols = []
-        for c in colorslist:
+        for c in color_list:
             if isinstance(c, str):
                 cols.append(colors.to_rgb(c))
             else:
