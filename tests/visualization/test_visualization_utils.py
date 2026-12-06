@@ -156,6 +156,9 @@ class TestColorWheel:
         # (1, 1, 1) among 0-255 colors is near black, not white
         wheel = color_wheel(65, color_list=[(1, 1, 1), (255, 0, 0), (0, 0, 255)])
         np.testing.assert_allclose(wheel[32, 64, :3], 1 / 255)
+        for too_few in ([], ["red"]):
+            with pytest.raises(ValueError, match="at least two"):
+                color_wheel(color_list=too_few)
         # pixel (32, 48) is at radius 0.5 on the red axis
         for gamma in (1.0, 0.5):
             wheel = color_wheel(65, color_list=["red", "lime", "blue"], gamma=gamma)

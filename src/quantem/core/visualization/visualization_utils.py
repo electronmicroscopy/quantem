@@ -719,11 +719,12 @@ def color_wheel(
     repeat : int, default=1
         Number of times the hues (or `color_list`) go round the wheel.
     color_list : list, optional
-        Colors placed evenly around the wheel, as matplotlib color names, hex
-        strings or RGB tuples. The tuples are all read as 0-1, or all as
-        0-255 when any of them has a value above 1. The last color is joined
-        back to the first, so the wheel has no seam; a list that already ends
-        with its first color is used as is. Leave `mode` as None with a list.
+        Two or more colors placed evenly around the wheel, as matplotlib
+        color names, hex strings or RGB tuples. The tuples are all read as
+        0-1, or all as 0-255 when any of them has a value above 1. The last
+        color is joined back to the first, so the wheel has no seam; a list
+        that already ends with its first color is used as is. Leave `mode`
+        as None with a list.
     gamma : float, default=1.0
         Brightness at radius r (0 at the center, 1 at the edge) is r**gamma.
         Use the gamma of the image the wheel labels, such as the gamma of
@@ -742,6 +743,8 @@ def color_wheel(
     """
     if color_list is not None and mode is not None:
         raise ValueError(f"color_list sets its own colors; it cannot be used with mode={mode!r}")
+    if color_list is not None and len(color_list) < 2:
+        raise ValueError(f"color_list needs at least two colors, got {len(color_list)}")
     if mode is None:
         mode = "perceptual" if color_list is None else "list"
     elif mode not in ("perceptual", "hsv"):
