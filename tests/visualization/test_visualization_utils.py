@@ -158,6 +158,21 @@ class TestColorWheel:
             wheel = color_wheel(65, colorslist=["red", "lime", "blue"], gamma=gamma)
             np.testing.assert_allclose(wheel[32, 48, 0], 0.5**gamma, err_msg=f"gamma={gamma}")
 
+    def test_perceptual_wheel_has_constant_lightness(self):
+        from colorspacious import cspace_convert
+
+        n = 129
+        y, x = np.mgrid[-1 : 1 : n * 1j, -1 : 1 : n * 1j]
+        rim = np.abs(np.hypot(x, y) - 0.95) < 0.02
+        spread = {}
+        for mode in ("hsv", "perceptual"):
+            J = cspace_convert(color_wheel(n, mode=mode)[rim, :3], "sRGB1", "JCh")[:, 0]
+            spread[mode] = J.max() - J.min()
+        assert spread["perceptual"] < 3, spread
+        assert spread["hsv"] > 30, spread
+        with pytest.raises(ValueError):
+            color_wheel(mode="perceptual", colorslist=["red", "blue"])
+
 
 class TestBilinearHistogram2D:
     def test_bins_weights(self):

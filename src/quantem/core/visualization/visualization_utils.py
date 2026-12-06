@@ -696,42 +696,65 @@ def color_wheel(
     repeat: int = 1,
     colorslist: list | None = None,
     gamma: float = 1.0,
+    mode: str = "hsv",
 ) -> np.ndarray:
     """Color wheel legend: angle sets the hue and radius sets the brightness.
 
     Used to label images colored by direction, such as composite dark field
     images or differential phase contrast.
 
+    The default HSV wheel matches composite_ddf. The perceptual wheel matches
+    the angle coloring of array_to_rgba, used by show_2d for complex arrays,
+    add_arg_cbar_to_ax and the ACOM angle maps: hue at constant CIECAM02
+    lightness, so the rim keeps one lightness all the way round, whereas the
+    HSV rim runs from dark blue to bright yellow.
+
     Parameters
     ----------
     n : int, default=256
         Size of the output image in pixels.
     saturation : float, default=1.0
-        Saturation of the hues, from 0 (gray) to 1 (full color).
+        Saturation of the hues, from 0 (gray) to 1 (full color). In the
+        perceptual mode it is the chroma_boost of array_to_rgba.
     repeat : int, default=1
         Number of times the hues (or `colorslist`) go round the wheel.
     colorslist : list, optional
         Colors placed evenly around the wheel, as matplotlib color names, hex
         strings or RGB tuples (0-1 or 0-255). The last color is joined back to
         the first, so the wheel has no seam; a list that already ends with its
-        first color is used as is. None uses the HSV hues.
+        first color is used as is. None uses the hues of `mode`.
     gamma : float, default=1.0
         Brightness at radius r (0 at the center, 1 at the edge) is r**gamma.
         Use the gamma of the image the wheel labels, such as the gamma of
         composite_ddf, so the legend matches it.
+    mode : {"hsv", "perceptual"}, default="hsv"
+        "hsv" uses HSV hues. "perceptual" uses array_to_rgba, so the wheel is
+        an exact legend for show_2d of a complex image, where the angle is
+        np.angle of the value. Cannot be combined with `colorslist`.
 
     Returns
     -------
     np.ndarray
         (n, n, 4) RGBA image in [0, 1], transparent outside the wheel.
     """
+    if mode not in ("hsv", "perceptual"):
+        raise ValueError(f"mode must be 'hsv' or 'perceptual', got {mode!r}")
+    if mode == "perceptual" and colorslist is not None:
+        raise ValueError(
+            "colorslist sets its own colors; it cannot be used with mode='perceptual'"
+        )
+
     y, x = np.mgrid[-1 : 1 : n * 1j, -1 : 1 : n * 1j]
     r = np.hypot(x, y)
-    hue = (np.arctan2(y, x) * repeat / (2 * np.pi)) % 1.0
+    angle = np.arctan2(y, x)
+    hue = (angle * repeat / (2 * np.pi)) % 1.0
     value = np.clip(r, 0, 1) ** gamma
     alpha = (r <= 1.0).astype(float)[..., None]
 
-    if colorslist is None:
+    if mode == "perceptual":
+        wrapped = np.angle(np.exp(1j * repeat * angle))
+        rgb = array_to_rgba(value, wrapped, chroma_boost=saturation)[..., :3]
+    elif colorslist is None:
         hsv = np.stack([hue, np.full_like(hue, saturation), value], axis=-1)
         rgb = colors.hsv_to_rgb(hsv)
     else:
