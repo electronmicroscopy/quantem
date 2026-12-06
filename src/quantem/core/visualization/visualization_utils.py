@@ -720,9 +720,10 @@ def color_wheel(
         Number of times the hues (or `color_list`) go round the wheel.
     color_list : list, optional
         Colors placed evenly around the wheel, as matplotlib color names, hex
-        strings or RGB tuples (0-1 or 0-255). The last color is joined back to
-        the first, so the wheel has no seam; a list that already ends with its
-        first color is used as is. None uses the hues of `mode`.
+        strings or RGB tuples. The tuples are all read as 0-1, or all as
+        0-255 when any of them has a value above 1. The last color is joined
+        back to the first, so the wheel has no seam; a list that already ends
+        with its first color is used as is. None uses the hues of `mode`.
     gamma : float, default=1.0
         Brightness at radius r (0 at the center, 1 at the edge) is r**gamma.
         Use the gamma of the image the wheel labels, such as the gamma of
@@ -758,13 +759,15 @@ def color_wheel(
         hsv = np.stack([hue, np.full_like(hue, saturation), value], axis=-1)
         rgb = colors.hsv_to_rgb(hsv)
     else:
-        cols = []
-        for c in color_list:
-            if isinstance(c, str):
-                cols.append(colors.to_rgb(c))
-            else:
-                c = np.asarray(c, dtype=float)[:3]
-                cols.append(tuple(c / 255.0 if c.max() > 1 else c))
+        # one scale for every tuple, so (1, 1, 1) among 0-255 colors is near black
+        tuples = [np.asarray(c, dtype=float)[:3] for c in color_list if not isinstance(c, str)]
+        scale = 255.0 if any(c.max() > 1 for c in tuples) else 1.0
+        cols = [
+            colors.to_rgb(c)
+            if isinstance(c, str)
+            else tuple(np.asarray(c, dtype=float)[:3] / scale)
+            for c in color_list
+        ]
         if not np.allclose(cols[0], cols[-1]):
             cols.append(cols[0])
         cmap = colors.LinearSegmentedColormap.from_list("wheel", cols, N=256)

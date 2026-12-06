@@ -153,6 +153,9 @@ class TestColorWheel:
         np.testing.assert_allclose(wheel[31, 63, :3], wheel[33, 63, :3], atol=0.1)
         np.testing.assert_allclose(wheel[32, 64], [1, 0, 0, 1])
         assert wheel[0, 0, 3] == 0, "corner should be outside the wheel"
+        # (1, 1, 1) among 0-255 colors is near black, not white
+        wheel = color_wheel(65, color_list=[(1, 1, 1), (255, 0, 0), (0, 0, 255)])
+        np.testing.assert_allclose(wheel[32, 64, :3], 1 / 255)
         # pixel (32, 48) is at radius 0.5 on the red axis
         for gamma in (1.0, 0.5):
             wheel = color_wheel(65, color_list=["red", "lime", "blue"], gamma=gamma)
