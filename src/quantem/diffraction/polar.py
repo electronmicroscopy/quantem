@@ -81,6 +81,9 @@ class PairDistributionFunction(AutoSerialize):
         G(r) recomputed from the corrected F(k), set by ``damp_origin_oscillations``.
     rho0 : float or None
         Atomic number density ρ₀ (atoms/Å³), used for the low-rcorrection and for g(r).
+    Ik_map, bg_map : torch.Tensor or None
+        I(k) and the fitted B(k) at every probe position, shape
+        (scan_row, scan_col, Nk). Set by ``calculate_Gr_map``.
 
     Exposed as read-only numpy-valued properties:
 
@@ -90,6 +93,9 @@ class PairDistributionFunction(AutoSerialize):
         Reduced pair distribution function G(r), obtained by windowed sine
         transform of F(k):
         G(r) = (2/π) ∫ F(k) · sin(2π · k · r) dk.
+    reduced_pdf_map : NDArray or None
+        G(r) at every probe position, shape (scan_row, scan_col, Nr). Set by
+        ``calculate_Gr_map``.
     pdf : NDArray or None
         Pair distribution function g(r) = 1 + G(r) / (4π · r · ρ₀).
 
@@ -147,6 +153,9 @@ class PairDistributionFunction(AutoSerialize):
         self.Fk_damped: torch.Tensor | None = None
         self.reduced_pdf_damped: torch.Tensor | None = None
         self.rho0: float | None = None
+        self.Ik_map: torch.Tensor | None = None
+        self.bg_map: torch.Tensor | None = None
+        self._reduced_pdf_map: torch.Tensor | None = None
 
     # ------------------------------------------------------------------
     # Constructors
@@ -339,6 +348,13 @@ class PairDistributionFunction(AutoSerialize):
         if self._reduced_pdf is None:
             return None
         return to_numpy(self._reduced_pdf)
+
+    @property
+    def reduced_pdf_map(self) -> NDArray | None:
+        """G(r) at every probe position as a numpy array, (scan_row, scan_col, Nr)."""
+        if self._reduced_pdf_map is None:
+            return None
+        return to_numpy(self._reduced_pdf_map)
 
     @property
     def pdf(self) -> NDArray | None:
@@ -814,6 +830,88 @@ class PairDistributionFunction(AutoSerialize):
                 else self._reduced_pdf
             )
             return [to_numpy(self._r), to_numpy(Gr)]
+        return None
+
+    def calculate_Gr_map(
+        self,
+        k_min_fit: float | None = None,
+        k_max_fit: float | None = None,
+        k_min_window: float | None = None,
+        k_max_window: float | None = None,
+        r_max: float = 20.0,
+        r_step: float = 0.02,
+        chunk_size: int = 16384,
+        returnval: bool = False,
+    ) -> list[NDArray] | None:
+        """
+        Calculate the reduced PDF G(r) at every probe position.
+
+        Each position's I(k) goes through the same steps as in :meth:`calculate_Gr`:
+        background fit, F(k), k window and sine transform. Frequency filtering and the
+        low-r correction are not applied. The per-position G(r) is the input for
+        :class:`~quantem.diffraction.PDFUnmixing`, and the per-position background B(k)
+        sets a support membrane's weight there.
+
+        Stored attributes:
+        * self.Ik_map, self.bg_map: (scan_row, scan_col, Nk)
+        * self.r, self.reduced_pdf_map: (Nr,) and (scan_row, scan_col, Nr)
+        * self.kmin_fit, self.kmax_fit, self.kmin_window, self.kmax_window
+
+        Parameters
+        ----------
+        k_min_fit, k_max_fit, k_min_window, k_max_window, r_max, r_step
+            As in :meth:`calculate_Gr`.
+        chunk_size : int, optional
+            Number of positions whose backgrounds are fitted together, to limit memory.
+        returnval : bool, optional
+            If True, return ``[r, G(r) map]`` as numpy arrays.
+
+        Returns
+        -------
+        list[np.ndarray] or None
+        """
+        k = torch.as_tensor(self.qq, dtype=torch.float32, device=self.device)
+        dk = k[1] - k[0]
+        self.kmin_fit = float(k.min()) if k_min_fit is None else k_min_fit
+        self.kmax_fit = float(k.max()) if k_max_fit is None else k_max_fit
+        self.kmin_window = self.kmin_fit if k_min_window is None else k_min_window
+        self.kmax_window = self.kmax_fit if k_max_window is None else k_max_window
+
+        polar_data = (
+            self.polar.tensor
+            if self.polar.array is None
+            else torch.from_numpy(np.ascontiguousarray(self.polar.array))
+        )  # (scan_row, scan_col, phi, k)
+        scan_row, scan_col, _, n_k = polar_data.shape
+        # azimuthal mean at every position, 16 scan rows at a time
+        Ik = torch.cat(
+            [
+                polar_data[row0 : row0 + 16].to(self.device).mean(dim=2)
+                for row0 in range(0, scan_row, 16)
+            ]
+        ).reshape(-1, n_k)  # (N, Nk)
+        fits = [
+            self.fit_bg_batched(Ik[i : i + chunk_size], self.kmin_fit, self.kmax_fit)
+            for i in range(0, len(Ik), chunk_size)
+        ]
+        bg, f = (torch.cat(parts) for parts in zip(*fits))  # each (N, Nk)
+        f_safe = torch.maximum(f, 1e-10 * f.amax(dim=1, keepdim=True))
+
+        # F(k), window and sine transform as in calculate_Gr, for all positions at once
+        Fk = 2 * torch.pi * (Ik - bg) * torch.clamp(k, min=1e-10) / f_safe
+        Fk_win = Fk * self._k_window(k, self.kmin_window, self.kmax_window)
+        r = torch.arange(0.0, r_max, r_step, dtype=torch.float64).to(
+            device=self.device, dtype=torch.float32
+        )
+        sine = (2 / torch.pi) * dk * 2 * torch.pi * torch.sin(2 * torch.pi * r * k[:, None])
+        Gr = Fk_win @ sine  # (N, Nr)
+
+        self.Ik_map = Ik.reshape(scan_row, scan_col, n_k)
+        self.bg_map = bg.reshape(scan_row, scan_col, n_k)
+        self._r = r
+        self._reduced_pdf_map = Gr.reshape(scan_row, scan_col, -1)
+        if returnval:
+            return [to_numpy(r), to_numpy(self._reduced_pdf_map)]
         return None
 
     def calculate_gr(

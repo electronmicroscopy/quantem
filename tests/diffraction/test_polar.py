@@ -409,6 +409,20 @@ class TestPDFCalculation:
         )
         assert pdf.reduced_pdf is not None
 
+    def test_calculate_Gr_map_matches_calculate_Gr_per_position(self, synthetic_4dstem_dataset):
+        """Each position of the G(r) map equals calculate_Gr on that position alone."""
+        pdf = PairDistributionFunction.from_data(synthetic_4dstem_dataset, find_origin=False)
+        # One position per background fit: the batched fit's stopping rule is shared by
+        # its batch, so only then is each fit exactly the one calculate_Gr makes.
+        _, G_map = pdf.calculate_Gr_map(k_min_fit=0.1, k_max_fit=2.0, chunk_size=1, returnval=True)
+        for row, col in [(0, 0), (1, 2), (2, 1)]:
+            mask = np.zeros((3, 3), dtype=bool)
+            mask[row, col] = True
+            _, G = pdf.calculate_Gr(
+                k_min_fit=0.1, k_max_fit=2.0, mask_realspace=mask, returnval=True
+            )
+            assert np.allclose(G_map[row, col], G, rtol=1e-4, atol=1e-4 * np.abs(G).max())
+
     def test_calculate_gr_requires_Gr(self, synthetic_dataset2d):
         """Test that calculate_gr raises if calculate_Gr has not been run."""
         pdf = PairDistributionFunction.from_data(
