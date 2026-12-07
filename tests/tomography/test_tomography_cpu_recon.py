@@ -27,6 +27,10 @@ pytestmark = [
 
 
 def test_cpu_inr_reconstruct_reduces_loss():
+    # HSiren init and the loader shuffle use the global torch RNG. About 7% of unseeded inits
+    # output negative values everywhere, the positivity clamp zeroes their gradient, and the
+    # loss never moves.
+    torch.manual_seed(0)
     rng = np.random.default_rng(0)
     n = 12
     series = (rng.random((5, n, n)) * 10).astype(np.float32)
@@ -37,7 +41,7 @@ def test_cpu_inr_reconstruct_reduces_loss():
 
     losses = tomo.epoch_losses
     assert len(losses) == 2
-    assert losses[-1] < losses[0]
+    assert losses[-1] < 0.9 * losses[0], f"loss did not drop: {losses}"
     view = tomo.obj_model.obj_view
     assert view.shape == (1, n, n, n)
     assert np.isfinite(view).all()
