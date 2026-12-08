@@ -690,6 +690,100 @@ except ValueError:
     pass
 
 
+def color_wheel(
+    n: int = 256,
+    saturation: float = 1.0,
+    repeat: int = 1,
+    color_list: list | None = None,
+    gamma: float = 1.0,
+    mode: str | None = None,
+) -> np.ndarray:
+    """Color wheel legend: angle sets the hue and radius sets the brightness.
+
+    Used to label images colored by direction, such as composite dark field
+    images or differential phase contrast.
+
+    The default perceptual wheel uses the angle coloring of array_to_rgba,
+    as do show_2d for complex arrays, add_arg_cbar_to_ax, the ACOM angle maps
+    and composite_ddf: hue at constant CIECAM02 lightness, so the rim keeps
+    one lightness all the way round. The HSV wheel (mode="hsv") is the
+    alternative; its rim runs from dark blue to bright yellow.
+
+    Parameters
+    ----------
+    n : int, default=256
+        Size of the output image in pixels.
+    saturation : float, default=1.0
+        Saturation of the hues, from 0 (gray) to 1 (full color). In the
+        perceptual mode it is the chroma_boost of array_to_rgba.
+    repeat : int, default=1
+        Number of times the hues (or `color_list`) go round the wheel.
+    color_list : list, optional
+        Two or more colors placed evenly around the wheel, as matplotlib
+        color names, hex strings or RGB tuples. The tuples are all read as
+        0-1, or all as 0-255 when any of them has a value above 1. The last
+        color is joined back to the first, so the wheel has no seam; a list
+        that already ends with its first color is used as is. Leave `mode`
+        as None with a list.
+    gamma : float, default=1.0
+        Brightness at radius r (0 at the center, 1 at the edge) is r**gamma.
+        Use the gamma of the image the wheel labels, such as the gamma of
+        composite_ddf, so the legend matches it.
+    mode : {"perceptual", "hsv"}, optional
+        "perceptual" uses array_to_rgba, so the wheel is an exact legend for
+        show_2d of a complex image, where the angle is np.angle of the value,
+        and for composite_ddf. "hsv" uses HSV hues, matching
+        composite_ddf(mode="hsv"). None (default) is "perceptual", or the
+        colors of `color_list` when one is given.
+
+    Returns
+    -------
+    np.ndarray
+        (n, n, 4) RGBA image in [0, 1], transparent outside the wheel.
+    """
+    if color_list is not None and mode is not None:
+        raise ValueError(f"color_list sets its own colors; it cannot be used with mode={mode!r}")
+    if color_list is not None and len(color_list) < 2:
+        raise ValueError(f"color_list needs at least two colors, got {len(color_list)}")
+    if mode is None:
+        mode = "perceptual" if color_list is None else "list"
+    elif mode not in ("perceptual", "hsv"):
+        raise ValueError(f"mode must be 'perceptual' or 'hsv', got {mode!r}")
+
+    y, x = np.mgrid[-1 : 1 : n * 1j, -1 : 1 : n * 1j]
+    r = np.hypot(x, y)
+    angle = np.arctan2(y, x)
+    hue = (angle * repeat / (2 * np.pi)) % 1.0
+    value = np.clip(r, 0, 1) ** gamma
+    alpha = (r <= 1.0).astype(float)[..., None]
+
+    if mode == "perceptual":
+        wrapped = np.angle(np.exp(1j * repeat * angle))
+        rgb = array_to_rgba(value, wrapped, chroma_boost=saturation)[..., :3]
+    elif mode == "hsv":
+        hsv = np.stack([hue, np.full_like(hue, saturation), value], axis=-1)
+        rgb = colors.hsv_to_rgb(hsv)
+    else:
+        # one scale for every tuple, so (1, 1, 1) among 0-255 colors is near black
+        tuples = [np.asarray(c, dtype=float)[:3] for c in color_list if not isinstance(c, str)]
+        scale = 255.0 if any(c.max() > 1 for c in tuples) else 1.0
+        cols = [
+            colors.to_rgb(c)
+            if isinstance(c, str)
+            else tuple(np.asarray(c, dtype=float)[:3] / scale)
+            for c in color_list
+        ]
+        if not np.allclose(cols[0], cols[-1]):
+            cols.append(cols[0])
+        cmap = colors.LinearSegmentedColormap.from_list("wheel", cols, N=256)
+        rgb = cmap(hue)[..., :3]
+        gray = rgb.mean(axis=-1, keepdims=True)
+        rgb = gray + saturation * (rgb - gray)
+        rgb = rgb * value[..., None]
+
+    return np.concatenate([rgb, alpha], axis=-1)
+
+
 def bilinear_histogram_2d(
     shape: tuple[int, int],
     x: NDArray,

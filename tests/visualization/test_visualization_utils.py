@@ -15,6 +15,7 @@ from quantem.core.visualization.visualization_utils import (
     add_scalebar_to_ax,
     array_to_rgba,
     bilinear_histogram_2d,
+    color_wheel,
     combine_arrays_to_rgba,
     estimate_scalebar_length,
     turbo_black,
@@ -143,6 +144,39 @@ class TestTurboBlack:
             assert np.allclose(colors[0, :3], 0.0), (num_colors, fade_len)  # starts at black
             assert np.allclose(colors[fade:], turbo[fade:]), (num_colors, fade_len)
             assert np.allclose(colors[fade - 1], turbo[fade - 1]), (num_colors, fade_len)
+
+
+class TestColorWheel:
+    def test_color_list_wheel_has_no_seam(self):
+        wheel = color_wheel(65, color_list=["red", "lime", (0, 0, 255)])
+        # just above and below the +x axis, where the list wraps from last to first
+        np.testing.assert_allclose(wheel[31, 63, :3], wheel[33, 63, :3], atol=0.1)
+        np.testing.assert_allclose(wheel[32, 64], [1, 0, 0, 1])
+        assert wheel[0, 0, 3] == 0, "corner should be outside the wheel"
+        # (1, 1, 1) among 0-255 colors is near black, not white
+        wheel = color_wheel(65, color_list=[(1, 1, 1), (255, 0, 0), (0, 0, 255)])
+        np.testing.assert_allclose(wheel[32, 64, :3], 1 / 255)
+        for too_few in ([], ["red"]):
+            with pytest.raises(ValueError, match="at least two"):
+                color_wheel(color_list=too_few)
+        # pixel (32, 48) is at radius 0.5 on the red axis
+        wheel = color_wheel(65, color_list=["red", "lime", "blue"], gamma=0.5)
+        np.testing.assert_allclose(wheel[32, 48, 0], 0.5**0.5)
+
+    def test_perceptual_wheel_has_constant_lightness(self):
+        from colorspacious import cspace_convert
+
+        n = 129
+        y, x = np.mgrid[-1 : 1 : n * 1j, -1 : 1 : n * 1j]
+        rim = np.abs(np.hypot(x, y) - 0.95) < 0.02
+        spread = {}
+        for mode in ("hsv", "perceptual"):
+            J = cspace_convert(color_wheel(n, mode=mode)[rim, :3], "sRGB1", "JCh")[:, 0]
+            spread[mode] = J.max() - J.min()
+        assert spread["perceptual"] < 3, spread
+        assert spread["hsv"] > 30, spread
+        with pytest.raises(ValueError):
+            color_wheel(mode="perceptual", color_list=["red", "blue"])
 
 
 class TestBilinearHistogram2D:
