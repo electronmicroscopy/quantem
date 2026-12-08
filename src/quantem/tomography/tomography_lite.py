@@ -1,9 +1,10 @@
 import os
-from typing import Literal, Self
+from typing import Literal, Self, cast
 
 import numpy as np
 import torch
 from numpy.typing import NDArray
+from torch import nn
 
 from quantem.core.datastructures.dataset3d import Dataset3d
 from quantem.core.ml.inr import HSiren
@@ -43,6 +44,11 @@ class TomographyLiteINR(Tomography):
 
         # Define the object model
         model = HSiren(alpha=1, winner_initialization=72)
+        # Start the object at a small positive density. The default final bias, U(-1/16, 1/16),
+        # is larger than the output's spatial variation at init, so about 1 seed in 20 starts
+        # negative everywhere and the positivity clamp passes no gradient.
+        with torch.no_grad():
+            cast(nn.Linear, model.net[-2]).bias.fill_(0.1)
         obj_model = ObjectINR.from_model(
             model=model,
             shape=(

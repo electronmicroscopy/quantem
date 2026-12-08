@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 import torch
 
+from quantem.core.ml.inr import HSiren
 from quantem.tomography.tomography_lite import TomographyLiteINR
 
 pytestmark = [
@@ -27,10 +28,10 @@ pytestmark = [
 
 
 def test_cpu_inr_reconstruct_reduces_loss():
-    # HSiren init and the loader shuffle use the global torch RNG. About 7% of unseeded inits
-    # output negative values everywhere, the positivity clamp zeroes their gradient, and the
-    # loss never moves.
-    torch.manual_seed(0)
+    # HSiren init and the loader shuffle use the global torch RNG. Seed 43 is one of the ~5% of
+    # inits that started negative everywhere before from_dataset set a positive final bias, so
+    # the positivity clamp passed no gradient and the loss never moved.
+    torch.manual_seed(43)
     rng = np.random.default_rng(0)
     n = 12
     series = (rng.random((5, n, n)) * 10).astype(np.float32)
@@ -45,3 +46,13 @@ def test_cpu_inr_reconstruct_reduces_loss():
     view = tomo.obj_model.obj_view
     assert view.shape == (1, n, n, n)
     assert np.isfinite(view).all()
+
+    # The WINNER noise comes from its own seeded generator, not the global torch RNG.
+    noise = []
+    for seed in (0, 1):
+        torch.manual_seed(seed)
+        base = HSiren(hidden_layers=1, hidden_features=8).net[0].linear.weight
+        torch.manual_seed(seed)
+        winner = HSiren(hidden_layers=1, hidden_features=8, winner_initialization=72)
+        noise.append(winner.net[0].linear.weight - base)
+    assert torch.allclose(noise[0], noise[1], atol=1e-6), "WINNER noise follows the torch seed"
