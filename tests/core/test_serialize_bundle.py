@@ -58,6 +58,7 @@ def test_torch_values_round_trip(tmp_path):
     holder.param = torch.nn.Parameter(torch.ones(2))
     holder.same_param = holder.param
     holder.sparse = torch.eye(3).to_sparse()  # stored with torch.save
+    holder.meta = torch.empty(2, 3, device="meta")  # has no values to store
     path = tmp_path / "torch_values"
     holder.save(path, mode="o")
     back = load(path)  # stored as strings and arrays, so no pickle is needed
@@ -73,6 +74,7 @@ def test_torch_values_round_trip(tmp_path):
     assert isinstance(back.param, torch.nn.Parameter) and back.param.requires_grad
     assert back.same_param is back.param
     assert torch.equal(back.sparse.to_dense(), torch.eye(3))
+    assert back.meta.is_meta and back.meta.shape == (2, 3)
 
 
 def test_bundle_round_trip(tmp_path):

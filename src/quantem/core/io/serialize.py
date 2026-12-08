@@ -26,9 +26,10 @@ import sys
 import tempfile
 import types
 import zlib
+from contextlib import ExitStack, contextmanager
 from importlib.metadata import version as package_version
 from pathlib import Path
-from typing import Any, Literal, Sequence, Union, cast
+from typing import Any, Iterator, Literal, Sequence, Union, cast
 from zipfile import ZipFile
 
 import dill
@@ -871,12 +872,13 @@ def _write_tensor(group: zarr.Group, name: str, tensor: torch.Tensor, compressor
 
     Only the tensor's own elements are stored, not the rest of a storage it is a
     view of. Dtypes NumPy lacks, such as bfloat16, are stored as integers of the
-    same size. Sparse, quantized and other special tensors are stored with torch.save.
+    same size. Sparse, quantized, meta and other special tensors are stored with torch.save.
     """
     if (
         type(tensor) not in (torch.Tensor, torch.nn.Parameter)
         or tensor.layout != torch.strided
         or tensor.is_quantized
+        or tensor.is_meta
     ):
         subgroup = group.require_group(name)
         subgroup.attrs["_torch_tensor"] = True
@@ -1034,46 +1036,54 @@ def _saved_object(store: LocalStore | ZipStore, folder: str) -> zarr.Group | Non
     return group if "_autoserialize" in group.attrs else None
 
 
-def _open_saved(path: str | Path) -> zarr.Group:
+@contextmanager
+def _open_saved(path: str | Path) -> Iterator[zarr.Group]:
     """Open a saved object read-only, from a directory or, in place, a .zip archive.
 
     Copies of saved files often gain one extra folder level: a folder dragged
     into a folder of the same name, or a zip made by the operating system,
     which wraps its contents in a folder. If `path` holds no saved object but
     exactly one subfolder that is one, that subfolder is opened.
-
-    The caller closes the returned group's store when done reading.
     """
-    path = os.fspath(path)
-    # read-only: loading never writes into the user's folders
-    if os.path.isdir(path):
-        store = LocalStore(path, read_only=True)
-        folders = [d for d in os.listdir(path) if os.path.isdir(os.path.join(path, d))]
-    elif os.path.isfile(path):
-        store = ZipStore(path, mode="r", read_only=True)
-        with ZipFile(path) as zf:
-            folders = list({name.split("/")[0] for name in zf.namelist() if "/" in name})
-    else:
-        raise FileNotFoundError(f"No such file or directory: {path!r}")
+    path = base = os.fspath(path)
+    with ExitStack() as stack:
+        names: list[str] = []
+        if os.path.isfile(path):
+            with ZipFile(path) as zf:
+                names = zf.namelist()
+                if any(name.startswith("./") for name in names):  # e.g. from `tar -a`
+                    # Zarr refuses "." in a path; extracting drops it
+                    base = stack.enter_context(tempfile.TemporaryDirectory())
+                    zf.extractall(base)
+        # read-only: loading never writes into the user's folders
+        if os.path.isdir(base):
+            store = LocalStore(base, read_only=True)
+            folders = [d for d in os.listdir(base) if os.path.isdir(os.path.join(base, d))]
+        elif os.path.isfile(base):
+            store = ZipStore(base, mode="r", read_only=True)
+            folders = list({name.split("/")[0] for name in names if "/" in name})
+        else:
+            raise FileNotFoundError(f"No such file or directory: {path!r}")
+        stack.callback(store.close)
 
-    root = _saved_object(store, "")
-    if root is not None:
-        return root
-    found = [
-        group
-        for folder in sorted(folders)
-        if not folder.startswith((".", "__MACOSX"))
-        and (group := _saved_object(store, folder)) is not None
-    ]
-    if len(found) == 1:
-        return found[0]
-    store.close()
-    hint = (
-        f"; it contains {len(found)} saved objects: " + ", ".join(g.path for g in found)
-        if found
-        else ""
-    )
-    raise FileNotFoundError(f"No saved quantem object at {path!r}{hint}.")
+        root = _saved_object(store, "")
+        if root is None:
+            found = [
+                group
+                for folder in sorted(folders)
+                if not folder.startswith((".", "__MACOSX"))
+                and (group := _saved_object(store, folder)) is not None
+            ]
+            if len(found) != 1:
+                hint = (
+                    f"; it contains {len(found)} saved objects: "
+                    + ", ".join(g.path for g in found)
+                    if found
+                    else ""
+                )
+                raise FileNotFoundError(f"No saved quantem object at {path!r}{hint}.")
+            root = found[0]
+        yield root
 
 
 def load(path: str | Path, skip: SkipSpec = (), *, allow_pickle: bool = False) -> Any:
@@ -1106,12 +1116,9 @@ def load(path: str | Path, skip: SkipSpec = (), *, allow_pickle: bool = False) -
         If the file holds such values and `allow_pickle` is False. The message
         lists them; nothing from them has been run.
     """
-    root = _open_saved(path)
-    reader = _Reader(root, *_split_skip(skip), allow_pickle=allow_pickle)
-    try:
+    with _open_saved(path) as root:
+        reader = _Reader(root, *_split_skip(skip), allow_pickle=allow_pickle)
         obj = reader.object(root)
-    finally:
-        root.store.close()
     if reader.refused:
         listing = "\n".join(f"  {entry}" for entry in reader.refused)
         raise ValueError(
@@ -1145,7 +1152,6 @@ def print_file(
     show_class_origin : bool, optional
         Show full class import path (module + class name) in output.
     """
-    root = _open_saved(path)
 
     def _recurse(obj: Any, prefix: str = "", current_depth: int = 0) -> None:
         if isinstance(obj, zarr.Group):
@@ -1216,10 +1222,8 @@ def print_file(
                     )
                     print(prefix + branch + f"{key}: {type_str}{display_val}")
 
-    try:
+    with _open_saved(path) as root:
         _recurse(root)
-    finally:
-        root.store.close()
 
 
 def _json_entries(entries: dict, label: str) -> dict:
