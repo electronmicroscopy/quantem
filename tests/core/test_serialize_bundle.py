@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 import torch
+import zarr
 from ase import Atoms
 
 from quantem.core.datastructures import Dataset2d
@@ -46,19 +47,32 @@ def test_ase_atoms_round_trip_keeps_occupancy(tmp_path):
     assert back.info == {"spacegroup_number": 229}
 
 
-def test_torch_device_dtype_and_generator_round_trip(tmp_path):
+def test_torch_values_round_trip(tmp_path):
     generator = torch.Generator().manual_seed(7)
     torch.rand(3, generator=generator)  # move the state past the seed
     holder = _Holder(device=torch.device("cpu"), dtype=torch.float64, generator=generator)
     holder.name = "x"
-    path = tmp_path / "device.zip"
+    large = torch.arange(1000.0).reshape(100, 10)
+    holder.view = large[2:4, ::3]  # stored without the rest of `large`
+    holder.bf16 = torch.tensor([1.5, -2.0], dtype=torch.bfloat16)  # a dtype NumPy lacks
+    holder.param = torch.nn.Parameter(torch.ones(2))
+    holder.same_param = holder.param
+    holder.sparse = torch.eye(3).to_sparse()  # stored with torch.save
+    path = tmp_path / "torch_values"
     holder.save(path, mode="o")
     back = load(path)  # stored as strings and arrays, so no pickle is needed
+
     assert torch.equal(torch.rand(3, generator=back.generator), torch.rand(3, generator=generator))
     assert isinstance(back.device, torch.device)
     assert back.device == torch.device("cpu")
     assert back.dtype is torch.float64
     assert back.name == "x"
+    assert zarr.open_group(path, mode="r")["view"].shape == (2, 4)
+    assert torch.equal(back.view, holder.view)
+    assert back.bf16.dtype is torch.bfloat16 and torch.equal(back.bf16, holder.bf16)
+    assert isinstance(back.param, torch.nn.Parameter) and back.param.requires_grad
+    assert back.same_param is back.param
+    assert torch.equal(back.sparse.to_dense(), torch.eye(3))
 
 
 def test_bundle_round_trip(tmp_path):

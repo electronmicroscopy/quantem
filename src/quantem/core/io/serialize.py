@@ -35,7 +35,7 @@ import dill
 import numpy as np
 import torch
 import zarr
-from zarr.storage import LocalStore
+from zarr.storage import LocalStore, ZipStore
 
 SkipSpec = Union[str, type, Sequence[Union[str, type]]]
 
@@ -80,6 +80,8 @@ _PICKLED = {
 _BIT_GENERATORS = {
     name: getattr(np.random, name) for name in ("PCG64", "MT19937", "Philox", "SFC64")
 }
+# Integer dtype of each element size, to store tensor dtypes NumPy lacks
+_SAME_SIZE_INT = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 _SKIP = object()  # returned by _Reader for a value that is not restored
 
 
@@ -200,7 +202,7 @@ class AutoSerialize:
         label = name or self.__class__.__name__
         print(f"{label}: class {mod_cls}")
 
-        def _recurse(val, prefix: str, current_depth: int, is_last: bool = True):
+        def _recurse(val, prefix: str, current_depth: int):
             def make_branch(idx, total):
                 # Choose tree branch chars based on position
                 last = idx == total - 1
@@ -251,7 +253,6 @@ class AutoSerialize:
                             subval,
                             prefix + new_indent,
                             current_depth + 1,
-                            idx == len(keys) - 1,
                         )
 
             # Handle containers: list or tuple
@@ -276,7 +277,6 @@ class AutoSerialize:
                             item,
                             prefix + new_indent,
                             current_depth + 1,
-                            idx == len(val) - 1,
                         )
 
             # Handle containers: dict
@@ -307,7 +307,6 @@ class AutoSerialize:
                             item,
                             prefix + new_indent,
                             current_depth + 1,
-                            idx == len(keys) - 1,
                         )
 
         _recurse(self, prefix="", current_depth=0)
@@ -369,20 +368,8 @@ class _Writer:
             group.attrs[name] = global_name  # "torch.nn.modules.batchnorm:BatchNorm2d"
             group.attrs[f"{name}.is_global"] = True
         elif isinstance(value, torch.Tensor):
-            if self._is_ref(value, group, name):
-                return
-            # torch.save keeps the dtype, requires_grad and Parameter type
-            subgroup = group.require_group(name)
-            subgroup.attrs.update(
-                {
-                    "_torch_tensor": True,
-                    "_tensor_shape": list(value.shape),
-                    "_tensor_dtype": str(value.dtype),
-                    "_tensor_device": str(value.device),
-                    "_tensor_requires_grad": bool(value.requires_grad),
-                }
-            )
-            _write_bytes(subgroup, "tensor", _torch_bytes(value))
+            if not self._is_ref(value, group, name):
+                _write_tensor(group, name, value, self.compressors)
         elif isinstance(value, torch.Generator):
             # Restored on the CPU, like tensors; a CPU generator keeps its state
             subgroup = group.require_group(name)
@@ -530,7 +517,7 @@ class _Reader:
         if kind not in ("list", "tuple", "set"):
             raise ValueError(f"Unknown container type {kind!r} at {group.path}")
         if group.attrs.get("_sequence_encoding") == "ndarray":
-            items = _read_array(group, "values").tolist()
+            items = _read_array(group["values"]).tolist()
         else:
             kinds = dict(_entries(group))
             items = [self._entry(group, str(i), kinds[str(i)]) for i in range(len(kinds))]
@@ -541,10 +528,7 @@ class _Reader:
         if kind == "attr":
             value = group.attrs[key]
             if group.attrs.get(f"{key}.is_ref"):
-                path = cast(str, value)
-                if path in self.loaded:
-                    return self.loaded[path]
-                return self._group(cast(zarr.Group, self.root[path]))
+                return self._node(self.root[cast(str, value)])
             if group.attrs.get(f"{key}.is_global"):
                 return self._global(_join(group.path, key), cast(str, value))
             if group.attrs.get(f"{key}.is_path"):
@@ -552,28 +536,32 @@ class _Reader:
             if group.attrs.get(f"{key}.is_torch_device"):
                 return torch.device(cast(str, value))
             if group.attrs.get(f"{key}.is_torch_dtype"):
-                dtype = getattr(torch, cast(str, value).removeprefix("torch."), None)
-                if not isinstance(dtype, torch.dtype):
-                    raise ValueError(f"{value!r} at {_join(group.path, key)} is not a torch dtype")
-                return dtype
+                return _torch_dtype(cast(str, value), _join(group.path, key))
             return value
-        if kind == "array":
-            array = _read_array(group, key)
-            pickled = _legacy_dill_payload(array)
-            if pickled is not None:
-                if not self.allow_pickle:
-                    return self._refuse(_join(group.path, key), "dill pickle")
-                return dill.loads(pickled)
-            if group.attrs.get(f"{key}.torch_save"):
-                return torch.from_numpy(array)
-            return array
-        return self._group(cast(zarr.Group, group[key]))
+        value = self._node(group[key])
+        if kind == "array" and group.attrs.get(f"{key}.torch_save"):  # older files
+            return torch.from_numpy(value)
+        return value
 
-    def _group(self, group: zarr.Group) -> Any:
-        # a referenced group may have been read before the traversal reaches it
-        if group.path not in self.loaded:
-            self.loaded[group.path] = self._read_group(group)
-        return self.loaded[group.path]
+    def _node(self, node: zarr.Array | zarr.Group) -> Any:
+        # a referenced value may have been read before the traversal reaches it
+        if node.path not in self.loaded:
+            if isinstance(node, zarr.Array):
+                self.loaded[node.path] = self._array_value(node)
+            else:
+                self.loaded[node.path] = self._read_group(node)
+        return self.loaded[node.path]
+
+    def _array_value(self, array: zarr.Array) -> Any:
+        if "_torch_tensor" in array.attrs:
+            return _read_tensor(array)
+        values = _read_array(array)
+        pickled = _legacy_dill_payload(values)
+        if pickled is None:
+            return values
+        if not self.allow_pickle:
+            return self._refuse(array.path, "dill pickle")
+        return dill.loads(pickled)
 
     def _read_group(self, group: zarr.Group) -> Any:
         attrs = group.attrs
@@ -582,13 +570,13 @@ class _Reader:
         if "_container_type" in attrs:
             return self.container(group)
         if attrs.get("_torch_tensor"):
-            data = io.BytesIO(_read_array(group, "tensor").tobytes())
+            data = io.BytesIO(_read_array(group["tensor"]).tobytes())
             return torch.load(data, map_location="cpu", weights_only=not self.allow_pickle)
         for marker, (key, description) in _PICKLED.items():
             if attrs.get(marker):
                 if not self.allow_pickle:
                     return self._refuse(group.path, description)
-                payload = _read_array(group, key).tobytes()
+                payload = _read_array(group[key]).tobytes()
                 if marker == "_dill":
                     return dill.loads(payload)
                 return torch.load(io.BytesIO(payload), map_location="cpu", weights_only=False)
@@ -603,7 +591,7 @@ class _Reader:
         if attrs.get("_torch_generator"):
             generator = torch.Generator()
             if attrs.get("device") == "cpu":
-                generator.set_state(torch.from_numpy(_read_array(group, "state")))
+                generator.set_state(torch.from_numpy(_read_array(group["state"])))
             else:  # another device's state does not fit a CPU generator
                 generator.manual_seed(cast(int, attrs["initial_seed"]))
             return generator
@@ -852,10 +840,16 @@ def _compressors(level: int | None) -> list[dict] | None:
     ]
 
 
-def _write_array(group: zarr.Group, name: str, array: np.ndarray, compressors) -> None:
+def _write_array(
+    group: zarr.Group, name: str, array: np.ndarray, compressors, attributes: dict | None = None
+) -> None:
     array = np.asarray(array)
     ds = group.create_array(
-        name=name, shape=array.shape, dtype=array.dtype, compressors=compressors
+        name=name,
+        shape=array.shape,
+        dtype=array.dtype,
+        compressors=compressors,
+        attributes=attributes,
     )
     ds[...] = array
 
@@ -864,12 +858,59 @@ def _write_bytes(group: zarr.Group, name: str, data: bytes) -> None:
     _write_array(group, name, np.frombuffer(data, dtype=np.uint8), compressors=None)
 
 
-def _read_array(group: zarr.Group, key: str) -> np.ndarray:
-    array = cast(zarr.Array, group[key])
+def _read_array(array: Any) -> np.ndarray:
+    array = cast(zarr.Array, array)
     shape = array.attrs.get("_original_shape")
     if shape is not None:  # older files stored zero-size arrays as a placeholder scalar
         return np.empty(tuple(cast(list[int], shape)), dtype=array.dtype)
     return np.asarray(array[...])
+
+
+def _write_tensor(group: zarr.Group, name: str, tensor: torch.Tensor, compressors) -> None:
+    """Store a tensor's values as a Zarr array, so reading it needs no pickle.
+
+    Only the tensor's own elements are stored, not the rest of a storage it is a
+    view of. Dtypes NumPy lacks, such as bfloat16, are stored as integers of the
+    same size. Sparse, quantized and other special tensors are stored with torch.save.
+    """
+    if (
+        type(tensor) not in (torch.Tensor, torch.nn.Parameter)
+        or tensor.layout != torch.strided
+        or tensor.is_quantized
+    ):
+        subgroup = group.require_group(name)
+        subgroup.attrs["_torch_tensor"] = True
+        _write_bytes(subgroup, "tensor", _torch_bytes(tensor))
+        return
+    values = tensor.detach().cpu().resolve_conj().resolve_neg()
+    try:
+        array = values.numpy()
+    except TypeError:
+        array = values.view(_SAME_SIZE_INT[values.element_size()]).numpy()
+    info = {
+        "dtype": str(tensor.dtype),
+        "requires_grad": tensor.requires_grad,
+        "parameter": isinstance(tensor, torch.nn.Parameter),
+    }
+    _write_array(group, name, array, compressors, attributes={"_torch_tensor": info})
+
+
+def _read_tensor(array: zarr.Array) -> torch.Tensor:
+    info = cast(dict[str, Any], array.attrs["_torch_tensor"])
+    tensor = torch.from_numpy(_read_array(array))
+    dtype = _torch_dtype(info["dtype"], array.path)
+    if tensor.dtype != dtype:
+        tensor = tensor.view(dtype)
+    if info["parameter"]:
+        return torch.nn.Parameter(tensor, requires_grad=info["requires_grad"])
+    return tensor.requires_grad_(info["requires_grad"])
+
+
+def _torch_dtype(name: str, path: str) -> torch.dtype:
+    dtype = getattr(torch, name.removeprefix("torch."), None)
+    if not isinstance(dtype, torch.dtype):
+        raise ValueError(f"{name!r} at {path} is not a torch dtype")
+    return dtype
 
 
 def _torch_bytes(value: Any) -> bytes:
@@ -914,16 +955,16 @@ def _read_atoms(group: zarr.Group) -> Any:
 
     if "arrays" in group.group_keys():
         arrays_group = cast(zarr.Group, group["arrays"])
-        arrays = {k: _read_array(arrays_group, k) for k in arrays_group.array_keys()}
+        arrays = {k: _read_array(arrays_group[k]) for k in arrays_group.array_keys()}
         text_arrays = cast(dict[str, Any], group.attrs.get("text_arrays", {}))
         arrays.update({k: np.asarray(v) for k, v in text_arrays.items()})
     else:  # files written before per-atom arrays were stored
-        arrays = {k: _read_array(group, k) for k in ("numbers", "positions")}
+        arrays = {k: _read_array(group[k]) for k in ("numbers", "positions")}
     atoms = Atoms(
         numbers=arrays.pop("numbers"),
         positions=arrays.pop("positions"),
-        cell=_read_array(group, "cell"),
-        pbc=_read_array(group, "pbc"),
+        cell=_read_array(group["cell"]),
+        pbc=_read_array(group["pbc"]),
     )
     for key, arr in arrays.items():
         atoms.set_array(key, arr)
@@ -984,60 +1025,55 @@ def _move_into_place(written: str, path: str, tmpdir: str) -> None:
         raise
 
 
-def _is_saved_object(directory: str) -> bool:
-    """True if `directory` is the root of a saved AutoSerialize object."""
+def _saved_object(store: LocalStore | ZipStore, folder: str) -> zarr.Group | None:
+    """The group in `folder` of `store` if it is the root of a saved object, else None."""
     try:
-        with open(os.path.join(directory, "zarr.json")) as f:
-            return "_autoserialize" in json.load(f).get("attributes", {})
+        group = zarr.open_group(store=store, path=folder, mode="r")
     except (OSError, ValueError):
-        return False
+        return None
+    return group if "_autoserialize" in group.attrs else None
 
 
-def _open_saved(path: str | Path) -> tuple[zarr.Group, Any]:
-    """Open a saved object read-only, from a directory or a .zip archive.
+def _open_saved(path: str | Path) -> zarr.Group:
+    """Open a saved object read-only, from a directory or, in place, a .zip archive.
 
     Copies of saved files often gain one extra folder level: a folder dragged
     into a folder of the same name, or a zip made by the operating system,
     which wraps its contents in a folder. If `path` holds no saved object but
     exactly one subfolder that is one, that subfolder is opened.
 
-    Returns
-    -------
-    root : zarr.Group
-        The object's root group.
-    tempdir : tempfile.TemporaryDirectory | None
-        Holds the extracted zip; keep it alive while reading.
+    The caller closes the returned group's store when done reading.
     """
     path = os.fspath(path)
-    tempdir = None
+    # read-only: loading never writes into the user's folders
     if os.path.isdir(path):
-        base = path
+        store = LocalStore(path, read_only=True)
+        folders = [d for d in os.listdir(path) if os.path.isdir(os.path.join(path, d))]
     elif os.path.isfile(path):
-        tempdir = tempfile.TemporaryDirectory()
-        with ZipFile(path, "r") as zf:
-            zf.extractall(tempdir.name)
-        base = tempdir.name
+        store = ZipStore(path, mode="r", read_only=True)
+        with ZipFile(path) as zf:
+            folders = list({name.split("/")[0] for name in zf.namelist() if "/" in name})
     else:
         raise FileNotFoundError(f"No such file or directory: {path!r}")
 
-    if not _is_saved_object(base):
-        found = [
-            os.path.join(base, d)
-            for d in sorted(os.listdir(base))
-            if not d.startswith((".", "__MACOSX")) and _is_saved_object(os.path.join(base, d))
-        ]
-        if len(found) != 1:
-            hint = (
-                f"; it contains {len(found)} saved objects: "
-                + ", ".join(os.path.basename(f) for f in found)
-                if found
-                else ""
-            )
-            raise FileNotFoundError(f"No saved quantem object at {path!r}{hint}.")
-        base = found[0]
-    # read-only: loading never writes into the user's folders
-    root = zarr.open_group(store=LocalStore(base, read_only=True), mode="r")
-    return root, tempdir
+    root = _saved_object(store, "")
+    if root is not None:
+        return root
+    found = [
+        group
+        for folder in sorted(folders)
+        if not folder.startswith((".", "__MACOSX"))
+        and (group := _saved_object(store, folder)) is not None
+    ]
+    if len(found) == 1:
+        return found[0]
+    store.close()
+    hint = (
+        f"; it contains {len(found)} saved objects: " + ", ".join(g.path for g in found)
+        if found
+        else ""
+    )
+    raise FileNotFoundError(f"No saved quantem object at {path!r}{hint}.")
 
 
 def load(path: str | Path, skip: SkipSpec = (), *, allow_pickle: bool = False) -> Any:
@@ -1070,13 +1106,12 @@ def load(path: str | Path, skip: SkipSpec = (), *, allow_pickle: bool = False) -
         If the file holds such values and `allow_pickle` is False. The message
         lists them; nothing from them has been run.
     """
-    root, tempdir = _open_saved(path)
+    root = _open_saved(path)
     reader = _Reader(root, *_split_skip(skip), allow_pickle=allow_pickle)
     try:
         obj = reader.object(root)
     finally:
-        if tempdir is not None:
-            tempdir.cleanup()
+        root.store.close()
     if reader.refused:
         listing = "\n".join(f"  {entry}" for entry in reader.refused)
         raise ValueError(
@@ -1110,13 +1145,13 @@ def print_file(
     show_class_origin : bool, optional
         Show full class import path (module + class name) in output.
     """
-    # Open the Zarr group from dir/zip
-    root, tempdir = _open_saved(path)
+    root = _open_saved(path)
 
-    def _recurse(obj: Any, prefix: str = "", current_depth: int = 0, is_last: bool = True) -> None:
+    def _recurse(obj: Any, prefix: str = "", current_depth: int = 0) -> None:
         if isinstance(obj, zarr.Group):
             # Collect all keys: attrs, arrays, and subgroups, for sorting/printing
-            keys = sorted(set(obj.attrs.keys()) | set(obj.array_keys()) | set(obj.group_keys()))
+            array_keys, group_keys = set(obj.array_keys()), set(obj.group_keys())
+            keys = sorted(set(obj.attrs.keys()) | array_keys | group_keys)
 
             # Print the root label (with class info and quantem version) at the top level
             if current_depth == 0:
@@ -1148,9 +1183,12 @@ def print_file(
                 branch = "└── " if last else "├── "
                 new_prefix = prefix + ("    " if last else "│   ")
 
-                if key in obj.group_keys():
-                    # Print nested groups (submodules, containers, etc)
+                if key in group_keys:
                     child_group = cast(zarr.Group, obj[key])
+                    if child_group.attrs.get("_torch_tensor"):  # stored with torch.save
+                        print(prefix + branch + f"{key}: torch.Tensor")
+                        continue
+                    # Print nested groups (submodules, containers, etc)
                     group_type = child_group.attrs.get("_container_type")
                     suffix = (
                         f" (_container_type = '{group_type}')"
@@ -1159,18 +1197,13 @@ def print_file(
                     )
                     print(prefix + branch + f"{key}{suffix}")
                     if depth is None or current_depth < depth - 1:
-                        _recurse(child_group, new_prefix, current_depth + 1, last)
+                        _recurse(child_group, new_prefix, current_depth + 1)
 
-                elif key in obj.array_keys():
-                    # Print info about arrays/tensors
+                elif key in array_keys:
                     arr = cast(zarr.Array, obj[key])
-                    is_torch = obj.attrs.get(f"{key}.torch_save", False)
-                    tensor_type = "ndarray"  # Default to ndarray for array_keys
-                    print(
-                        prefix
-                        + branch
-                        + f"{key}: {tensor_type} shape={arr.shape} is_torch={is_torch}"
-                    )
+                    is_tensor = "_torch_tensor" in arr.attrs or obj.attrs.get(f"{key}.torch_save")
+                    kind = "torch.Tensor" if is_tensor else "ndarray"
+                    print(prefix + branch + f"{key}: {kind} shape={arr.shape}")
 
                 else:
                     # Print scalar/group attribute values
@@ -1183,26 +1216,10 @@ def print_file(
                     )
                     print(prefix + branch + f"{key}: {type_str}{display_val}")
 
-            # Check for tensors in new format that might not be in the main keys
-            for key in obj.group_keys():
-                if key not in printable_keys:  # Skip if already printed
-                    child_group = cast(zarr.Group, obj[key])
-                    if child_group.attrs.get("_torch_tensor"):
-                        # This is a tensor in the new format
-                        tensor_shape = child_group.attrs.get("_tensor_shape", "unknown")
-                        requires_grad = child_group.attrs.get("_tensor_requires_grad", False)
-                        grad_info = " (requires_grad=True)" if requires_grad else ""
-                        print(
-                            prefix
-                            + "└── "
-                            + f"{key}: torch.Tensor shape={tensor_shape}{grad_info}"
-                        )
-
     try:
         _recurse(root)
     finally:
-        if tempdir is not None:
-            tempdir.cleanup()
+        root.store.close()
 
 
 def _json_entries(entries: dict, label: str) -> dict:
