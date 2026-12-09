@@ -241,12 +241,12 @@ def test_plot_cluster_scatter_center():
 
 
 def test_composite_matches_color_wheel():
-    # image 1 of 4 sits at angle pi / 2, straight down the wheel; full intensity
-    # is the rim (row 64) and an intensity of 0.5 after gamma is radius 0.5 (row 48)
+    # image 1 of 4 sits at angle pi / 2, anticlockwise from +x: straight up the
+    # wheel; full intensity is the rim (row 0) and 0.5 after gamma is radius 0.5 (row 16)
     images = np.zeros((4, 1, 2))
     images[1, 0] = [1.0, 0.5**3]
     for mode in ("perceptual", "hsv"):
         comp = ddf.composite_ddf(images, gamma=1 / 3, mode=mode)
         wheel = ddf.color_wheel(65, mode=mode)
-        np.testing.assert_allclose(comp[0, 0], wheel[64, 32, :3], atol=1e-12, err_msg=mode)
-        np.testing.assert_allclose(comp[0, 1], wheel[48, 32, :3], atol=1e-12, err_msg=mode)
+        np.testing.assert_allclose(comp[0, 0], wheel[0, 32, :3], atol=1e-12, err_msg=mode)
+        np.testing.assert_allclose(comp[0, 1], wheel[16, 32, :3], atol=1e-12, err_msg=mode)
