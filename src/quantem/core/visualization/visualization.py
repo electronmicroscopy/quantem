@@ -58,6 +58,140 @@ Show2dScalebarInput: TypeAlias = (
 CmapType: TypeAlias = str | colors.Colormap
 
 
+def _norm_from_config(
+    norm_config: NormalizationConfig, data: NDArray | None = None
+) -> CustomNormalization:
+    """Build a CustomNormalization from a config, fitting data-dependent limits on ``data``."""
+    return CustomNormalization(
+        interval_type=norm_config.interval_type,
+        stretch_type=norm_config.stretch_type,
+        lower_quantile=norm_config.lower_quantile,
+        upper_quantile=norm_config.upper_quantile,
+        vmin=norm_config.vmin,
+        vmax=norm_config.vmax,
+        vcenter=norm_config.vcenter,
+        half_range=norm_config.half_range,
+        power=norm_config.power,
+        logarithmic_index=norm_config.logarithmic_index,
+        asinh_linear_range=norm_config.asinh_linear_range,
+        data=data,
+    )
+
+
+def _draw_scalebar(ax: Any, width_px: int, scalebar_config: ScalebarConfig) -> None:
+    """Draw a resolved scale bar on ``ax`` for an image ``width_px`` pixels wide."""
+    add_scalebar_to_ax(
+        ax,
+        width_px,
+        scalebar_config.sampling,
+        scalebar_config.length,
+        scalebar_config.units,
+        scalebar_config.width_px,
+        scalebar_config.pad_px,
+        scalebar_config.color,
+        scalebar_config.loc,
+        scalebar_config.fontsize,
+        scalebar_config.bold,
+        box=scalebar_config.box,
+        box_color=scalebar_config.box_color,
+        box_alpha=scalebar_config.box_alpha,
+        outline_color=scalebar_config.outline_color,
+        outline_width=scalebar_config.outline_width,
+        display_units=scalebar_config.display_units,
+    )
+
+
+# keywords that _resolve_normalization reads when no norm is given
+_NORM_KWARGS = ("vmin", "vmax", "lower_quantile", "upper_quantile", "stretch_type")
+
+
+def _channels_to_rgb(
+    array: NDArray,
+    *,
+    norm: Any = None,
+    same_scale: bool = False,
+    **kwargs: Any,
+) -> NDArray:
+    """Normalize a (3, H, W) channel stack to an (H, W, 3) RGB image in [0, 1].
+
+    ``norm`` is one normalization for every channel or a sequence of three, one per
+    channel. Data-dependent limits (quantiles) are fitted per channel, or over all
+    three channels when ``same_scale`` is True. With no normalization given, ``uint8``
+    data is shown as 0-255.
+    """
+    array = np.asarray(array)
+    if array.ndim != 3 or array.shape[0] != 3:
+        raise ValueError(f"Expected a (3, height, width) array, got shape {array.shape}.")
+    if np.iscomplexobj(array):
+        raise TypeError("RGB display needs real-valued channels, got complex data.")
+
+    if isinstance(norm, (list, tuple)):
+        if len(norm) != 3:
+            raise ValueError(f"A per-channel norm needs 3 entries, got {len(norm)}.")
+        norms = list(norm)
+    else:
+        norms = [norm] * 3
+    if (
+        array.dtype == np.uint8
+        and all(n is None for n in norms)
+        and not any(k in kwargs for k in _NORM_KWARGS)
+    ):
+        norms = [{"interval_type": "manual", "vmin": 0, "vmax": 255}] * 3
+
+    array = array.astype(np.float32)
+    rgb = np.empty((*array.shape[1:], 3), dtype=np.float32)
+    for c in range(3):
+        norm_obj = _norm_from_config(
+            _resolve_normalization(norms[c], **kwargs), array if same_scale else array[c]
+        )
+        rgb[..., c] = np.ma.filled(norm_obj(array[c]), np.nan)
+    return np.clip(np.nan_to_num(rgb, nan=0.0), 0.0, 1.0)
+
+
+def _show_2d_rgb(
+    dataset: Any,
+    *,
+    norm: NormInputCell | Sequence[NormInputCell] | None = None,
+    same_scale: bool = False,
+    scalebar: ScalebarInputCell = None,
+    cbar: bool = False,
+    title: str | None = None,
+    figax: tuple[Any, Any] | None = None,
+    figsize: tuple[int, int] = (8, 8),
+    show_ticks: bool = False,
+    cmap: Any = None,
+    chroma_boost: float = 1.0,
+    **kwargs: Any,
+) -> tuple[Any, Any]:
+    """Render a DatasetRGB as one color panel with an optional scale bar.
+
+    ``cmap`` and ``chroma_boost`` do not apply to color images and are ignored.
+    """
+    rgb = dataset.to_rgb(norm=norm, same_scale=same_scale, **kwargs)
+    scalebar_config = _resolve_scalebar(scalebar, **kwargs)
+
+    if figax is None:
+        fig, ax = plt.subplots(figsize=figsize)
+    else:
+        fig, ax = figax
+
+    ax.imshow(rgb, interpolation=config.get("viz.interpolation"))
+
+    if title is not None:
+        ax.set_title(title, fontsize=kwargs.get("title_fontsize", 12))
+    if not show_ticks:
+        ax.set(xticks=[], yticks=[])
+    if cbar:
+        warnings.warn("cbar is not available for RGB images and is ignored.", stacklevel=3)
+    if scalebar_config is not None:
+        _draw_scalebar(ax, rgb.shape[1], scalebar_config)
+
+    for spine in ax.spines.values():
+        spine.set_linewidth(kwargs.get("spine_linewidth", 1))
+
+    return fig, ax
+
+
 def _show_2d_array(
     array: NDArray,
     *,
@@ -125,20 +259,7 @@ def _show_2d_array(
     norm_config = _resolve_normalization(norm, **kwargs)
     scalebar_config = _resolve_scalebar(scalebar, **kwargs)
 
-    norm_obj = CustomNormalization(
-        interval_type=norm_config.interval_type,
-        stretch_type=norm_config.stretch_type,
-        lower_quantile=norm_config.lower_quantile,
-        upper_quantile=norm_config.upper_quantile,
-        vmin=norm_config.vmin,
-        vmax=norm_config.vmax,
-        vcenter=norm_config.vcenter,
-        half_range=norm_config.half_range,
-        power=norm_config.power,
-        logarithmic_index=norm_config.logarithmic_index,
-        asinh_linear_range=norm_config.asinh_linear_range,
-        data=amplitude,
-    )
+    norm_obj = _norm_from_config(norm_config, amplitude)
 
     scaled_amplitude = norm_obj(amplitude)
     rgba = array_to_rgba(scaled_amplitude, angle, cmap=cmap, chroma_boost=chroma_boost)
@@ -169,25 +290,7 @@ def _show_2d_array(
             cb_abs.ax.yaxis.set_label_coords(0.5, -0.07)
 
     if scalebar_config is not None:
-        add_scalebar_to_ax(
-            ax,
-            rgba.shape[1],
-            scalebar_config.sampling,
-            scalebar_config.length,
-            scalebar_config.units,
-            scalebar_config.width_px,
-            scalebar_config.pad_px,
-            scalebar_config.color,
-            scalebar_config.loc,
-            scalebar_config.fontsize,
-            scalebar_config.bold,
-            box=scalebar_config.box,
-            box_color=scalebar_config.box_color,
-            box_alpha=scalebar_config.box_alpha,
-            outline_color=scalebar_config.outline_color,
-            outline_width=scalebar_config.outline_width,
-            display_units=scalebar_config.display_units,
-        )
+        _draw_scalebar(ax, rgba.shape[1], scalebar_config)
 
     for spine in ax.spines.values():  # fixes asymmetry of bbox for some reason
         spine.set_linewidth(kwargs.get("spine_linewidth", 1))
@@ -254,19 +357,7 @@ def _show_2d_combined(
     norm_config = _resolve_normalization(norm, **kwargs)
     scalebar_config = _resolve_scalebar(scalebar)
 
-    norm_obj = CustomNormalization(
-        interval_type=norm_config.interval_type,
-        stretch_type=norm_config.stretch_type,
-        lower_quantile=norm_config.lower_quantile,
-        upper_quantile=norm_config.upper_quantile,
-        vmin=norm_config.vmin,
-        vmax=norm_config.vmax,
-        vcenter=norm_config.vcenter,
-        half_range=norm_config.half_range,
-        power=norm_config.power,
-        logarithmic_index=norm_config.logarithmic_index,
-        asinh_linear_range=norm_config.asinh_linear_range,
-    )
+    norm_obj = _norm_from_config(norm_config)
 
     # Convert Sequence to list for list_of_arrays_to_rgba
     list_of_arrays_list = list(list_of_arrays)
@@ -292,39 +383,21 @@ def _show_2d_combined(
         raise NotImplementedError()
 
     if scalebar_config is not None:
-        add_scalebar_to_ax(
-            ax,
-            rgba.shape[1],
-            scalebar_config.sampling,
-            scalebar_config.length,
-            scalebar_config.units,
-            scalebar_config.width_px,
-            scalebar_config.pad_px,
-            scalebar_config.color,
-            scalebar_config.loc,
-            scalebar_config.fontsize,
-            scalebar_config.bold,
-            box=scalebar_config.box,
-            box_color=scalebar_config.box_color,
-            box_alpha=scalebar_config.box_alpha,
-            outline_color=scalebar_config.outline_color,
-            outline_width=scalebar_config.outline_width,
-            display_units=scalebar_config.display_units,
-        )
+        _draw_scalebar(ax, rgba.shape[1], scalebar_config)
 
     return fig, ax
 
 
 def _dataset_calibration_grid(arrays: Any) -> list[list[tuple[float, str] | None]]:
-    """Return (sampling, units) for each Dataset2d in the input grid, None for plain arrays.
+    """Return (sampling, units) for each Dataset2d/DatasetRGB in the grid, None for plain arrays.
 
     Mirrors the grid layout of ``_normalize_show_input_to_grid`` so entries line up
     with the panels, and must be called before ``to_cpu`` strips the datasets.
     """
-    from quantem.core.datastructures import Dataset2d
+    from quantem.core.datastructures import Dataset2d, DatasetRGB
 
     def calib(obj: Any) -> tuple[float, str] | None:
-        if isinstance(obj, Dataset2d):
+        if isinstance(obj, (Dataset2d, DatasetRGB)):
             return float(obj.sampling[-1]), str(obj.units[-1])
         return None
 
@@ -353,6 +426,10 @@ def _normalize_show_input_to_grid(
     list of lists of ndarray
         Normalized grid format where each inner list represents a row of arrays.
     """
+    from quantem.core.datastructures import DatasetRGB
+
+    if isinstance(arrays, DatasetRGB):
+        return [[arrays]]
     if isinstance(arrays, np.ndarray):
         if not np.iscomplexobj(arrays):
             arrays = arrays.astype(np.float32)  # int/bool arrays can cause issues with norm
@@ -509,7 +586,10 @@ def show_2d(
     ----------
     arrays : ndarray or sequence of ndarray or sequence of sequences of ndarray
         The arrays to visualize. Can be a single array, a sequence of arrays,
-        or a nested sequence representing a grid of arrays.
+        or a nested sequence representing a grid of arrays. Dataset2d and DatasetRGB
+        panels take the scale bar calibration from the dataset; a DatasetRGB panel is
+        shown as one color image with ``norm`` applied to each channel (pass
+        ``same_scale=True`` to fit the limits over all channels together).
     norm : NormalizationConfig or dict or str, optional
         Configuration for normalizing the data before visualization. This can be a string,
         dictionary, or a NormalizationConfig object. Strings for preset normalization types
@@ -606,9 +686,15 @@ def show_2d(
     nrows = len(grid)
     ncols = max(len(row) for row in grid)
 
+    from quantem.core.datastructures import DatasetRGB
+
     if kwargs.pop("combine_images", False):
         if nrows > 1:
             raise ValueError()
+        if any(isinstance(a, DatasetRGB) for a in grid[0]):
+            raise ValueError(
+                "combine_images does not accept DatasetRGB, which is already a color image."
+            )
         if isinstance(norm, Sequence):  # flatten norm
             norm = norm[0] if not isinstance(norm[0], Sequence) else norm[0][0]
         if isinstance(scalebar, Sequence):  # flatten scalebar
@@ -663,7 +749,8 @@ def show_2d(
                     normalized_args[i][j]["scalebar"] = _fill_scalebar_calibration(
                         normalized_args[i][j]["scalebar"], *calibration
                     )
-                _show_2d_array(
+                show_panel = _show_2d_rgb if isinstance(array, DatasetRGB) else _show_2d_array
+                show_panel(
                     array,
                     figax=figax_local,
                     **normalized_args[i][j],
