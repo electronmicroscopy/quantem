@@ -31,6 +31,7 @@ Contributions are broken down by module:
 ## Spectroscopy
 - [Stephanie Ribet](https://github.com/smribet)
 - [Niko Vlahakis](https://github.com/nwvlahakis)
+- [Yael Tsarfati](https://github.com/yaeltsarfati)
 
 ## Tomography 
 - [Cedric Lim](https://github.com/cedriclim1)
