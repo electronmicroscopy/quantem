@@ -11,6 +11,35 @@ from quantem.core.io.serialize import AutoSerialize
 from quantem.imaging.lattice_visualization import PLOT_REGISTRY
 
 
+def _lattice_index_range(r0, u, v, H: int, W: int) -> tuple[int, int, int, int]:
+    """
+    Integer lattice indices (a_min, a_max, b_min, b_max) whose points r0 + a u + b v can fall
+    inside an H x W image, found by projecting the image corners onto the basis [u v].
+
+    Raises
+    ------
+    ValueError
+        If the range holds more lattice cells than the image has pixels. That happens only for
+        a collapsed or nearly parallel u, v, and covering the image with such a basis would
+        allocate arrays far larger than the image.
+    """
+    A = np.column_stack((u, v))
+    corners = np.array([[0.0, 0.0], [H, 0.0], [0.0, W], [H, W]], dtype=float)
+    ab = np.linalg.lstsq(A, (corners - np.asarray(r0, dtype=float)[None, :]).T, rcond=None)[0]
+    if not np.all(np.isfinite(ab)):
+        raise ValueError(f"u = {u} and v = {v} are not a valid lattice basis.")
+    a_min, a_max = int(np.floor(ab[0].min())), int(np.ceil(ab[0].max()))
+    b_min, b_max = int(np.floor(ab[1].min())), int(np.ceil(ab[1].max()))
+    n_cells = (a_max - a_min + 1) * (b_max - b_min + 1)
+    if n_cells > H * W:
+        raise ValueError(
+            f"u = {np.round(u, 3)} and v = {np.round(v, 3)} tile the {H} x {W} image with "
+            f"{n_cells} lattice cells, more than it has pixels: u and v are collapsed or "
+            "nearly parallel. Check the lattice vectors stored in self._lat."
+        )
+    return a_min, a_max, b_min, b_max
+
+
 class Lattice(AutoSerialize):
     """
     Atomic lattice fitting in 2D.
@@ -150,6 +179,7 @@ class Lattice(AutoSerialize):
             Enter as (row, col) as a numpy array, list, or tuple.
         refine_lattice : bool, default=True
             If True, refines the values of r0, u, and v by maximizing the bilinear intensity sum.
+            Each component of u and v stays within 25% of the initial vector length.
         block_size : int | None , default=None
             Fit the lattice points in steps of block_size * lattice_vectors(u, v).
             For example, if block_size = 5, then the lattice points will be fit in steps of
@@ -202,23 +232,8 @@ class Lattice(AutoSerialize):
             im = np.asarray(self._image.array, dtype=float)
             r0, u, v = (np.asarray(x, dtype=float) for x in self._lat)
 
-            corners = np.array(
-                [
-                    [0.0, 0.0],
-                    [float(H), 0.0],
-                    [0.0, float(W)],
-                    [float(H), float(W)],
-                ],
-                dtype=float,
-            )
-
-            # a,b from corners; A = [u v] in columns (2x2), rhs = (corner - r0)
-            A = np.column_stack((u, v))  # (2,2)
-            ab = np.linalg.lstsq(A, (corners - r0[None, :]).T, rcond=None)[0]  # (2,4)
-
-            # Getting the min and max values for the indices a, b from the corners
-            a_min, a_max = int(np.floor(ab[0].min())), int(np.ceil(ab[0].max()))
-            b_min, b_max = int(np.floor(ab[1].min())), int(np.ceil(ab[1].max()))
+            # Range of lattice indices a, b that cover the image
+            a_min, a_max, b_min, b_max = _lattice_index_range(r0, u, v, H, W)
 
             max_ind = max(abs(a_min), a_max, abs(b_min), b_max)
             if not block_size:
@@ -317,10 +332,20 @@ class Lattice(AutoSerialize):
 
             current_basis = None
 
+            # Unbounded, the intensity sum can grow by shrinking u or v toward zero, which
+            # stacks many lattice points on the brightest peaks. Reject any component of u or v
+            # that moves by more than 25% of the initial vector length; the origin is free.
+            # (Powell bounds would instead search the whole allowed range on every line search
+            # and leave the local maximum near the initial lattice.)
+            uv_init = np.vstack((u, v))
+            uv_max_step = 0.25 * np.linalg.norm(uv_init, axis=1, keepdims=True)
+
             def objective(theta: np.ndarray) -> float:
                 """Function to be minimized"""
                 # theta is 6-vector -> (3,2) matrix [[r0],[u],[v]]
                 lat = theta.reshape(3, 2)
+                if np.any(np.abs(lat[1:] - uv_init) > uv_max_step):
+                    return PENALTY
                 xy = current_basis @ lat  # (N,2) with columns (x,y)
                 # Negative: maximize intensity sum by minimizing its negative
                 return -bilinear_sum(im, xy)
@@ -522,18 +547,8 @@ class Lattice(AutoSerialize):
         A = np.column_stack((u, v))
 
         # DETERMINE RANGE OF LATTICE INDICES
-        # Approximate the range of lattice indices (a, b) by
-        # estimating the indices at the corners of the image
-
-        corners = np.array(
-            [[0.0, 0.0], [float(H), 0.0], [0.0, float(W)], [float(H), float(W)]], dtype=float
-        )
-        # Solve A @ [a, b]^T = corner - r0 to find fractional lattice indices at corners
-        ab = np.linalg.lstsq(A, (corners - r0[None, :]).T, rcond=None)[0]
-
-        # Round to integers to get the bounding box of visible lattice indices
-        a_min, a_max = int(np.floor(np.min(ab[0]))), int(np.ceil(np.max(ab[0])))
-        b_min, b_max = int(np.floor(np.min(ab[1]))), int(np.ceil(np.max(ab[1])))
+        # Bounding box of the lattice indices (a, b) at the image corners
+        a_min, a_max, b_min, b_max = _lattice_index_range(r0, u, v, H, W)
 
         # AUTOMATIC DETECTION RADIUS ESTIMATION
         def _auto_radius_px() -> float:
@@ -930,9 +945,10 @@ class Lattice(AutoSerialize):
             - Parameter bounds:
             - Center (x_c, y_c) limited to within max_move_px of the initial center and within
                 image bounds.
-            - amp in [0, max(pmax - pmin, 4 * amp0)], using local patch extrema and initial amp0.
-            - sigma in [0.25, max(2 x fit_radius, 1.0)].
-            - bg in [pmin * (pmax - pmin), pmax + (pmax - pmin)].
+            - amp in [0, pmax + (pmax - pmin)], using the extrema of the pixels in the circle.
+            - sigma in [0.25, max(1.1 x fit_radius, 1.0)] (1.5 x for a user fit_radius).
+            - bg in [0, pmax + (pmax - pmin)].
+            - An empty range is widened and the initial guess is clipped into the bounds.
             - Optimization uses scipy.optimize.least_squares with "trf" method and "soft_l1" loss.
 
         Automatic fitting radius (when fit_radius is None)
@@ -1169,19 +1185,25 @@ class Lattice(AutoSerialize):
                 y_ub = min(y0 + max_move, W - 1.0)
 
                 # Lower and upper bounds for all five parameters
-                lb = [x_lb, y_lb, 0.0, 0.25, 0.0]
-                ub = [
-                    x_ub,
-                    y_ub,
-                    pmax + (pmax - pmin),
-                    max(
-                        1.1 * r_fit if abs(r_fit - _auto_radius_px()) < 1e-6 else 1.5 * r_fit, 1.0
-                    ),
-                    pmax + (pmax - pmin),
-                ]
+                lb = np.array([x_lb, y_lb, 0.0, 0.25, 0.0])
+                ub = np.array(
+                    [
+                        x_ub,
+                        y_ub,
+                        pmax + (pmax - pmin),
+                        max(
+                            1.1 * r_fit if abs(r_fit - _auto_radius_px()) < 1e-6 else 1.5 * r_fit,
+                            1.0,
+                        ),
+                        pmax + (pmax - pmin),
+                    ]
+                )
 
-                # Initial guess for optimization
-                theta0 = [x0, y0, amp0, sig0, bg0]
+                # least_squares needs lb < ub and lb <= theta0 <= ub. A patch without a peak
+                # (flat or all negative) or one darker than its surroundings breaks both, so
+                # widen empty ranges and clip the initial guess into the bounds.
+                ub = np.maximum(ub, lb + 1e-6)
+                theta0 = np.clip([x0, y0, amp0, sig0, bg0], lb, ub)
 
                 # NON-LINEAR LEAST-SQUARES OPTIMIZATION
                 res = least_squares(

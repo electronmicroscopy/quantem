@@ -7,6 +7,22 @@ from quantem.core.io.serialize import load
 from quantem.imaging.lattice import Lattice
 
 
+def _peak_grid_image(rng: np.random.Generator, max_shift: int) -> np.ndarray:
+    """100 x 100 noise image with a 3 x 3 grid of Gaussian peaks at 25 px spacing, each
+    shifted by up to max_shift px in each direction."""
+    H, W = 100, 100
+    image = rng.normal(size=(H, W)) * 0.1
+    yy, xx = np.ogrid[-10:11, -10:11]
+    peak = np.exp(-(xx**2 + yy**2) / 20.0)
+    for y in (25, 50, 75):
+        for x in (25, 50, 75):
+            ys, xs = y + rng.integers(-max_shift, max_shift + 1, size=2)
+            y0, y1 = max(0, ys - 10), min(H, ys + 11)
+            x0, x1 = max(0, xs - 10), min(W, xs + 11)
+            image[y0:y1, x0:x1] += peak[: y1 - y0, : x1 - x0]
+    return image
+
+
 class TestLatticeInit:
     """Test Lattice initialization and from_data."""
 
@@ -153,6 +169,14 @@ class TestDefineLatticeVectors:
         with pytest.raises(ValueError):
             lattice.define_lattice_vectors(origin=[50, 50], u=[5, 0], v=[10, 0])
 
+    def test_refinement_does_not_collapse(self):
+        """Refinement keeps u and v near the 25 px spacing (it used to shrink u to ~0 here)."""
+        lattice = Lattice.from_data(_peak_grid_image(np.random.default_rng(42), max_shift=2))
+        lattice.define_lattice_vectors(origin=[23.0, 24.0], u=[27.0, 0.0], v=[0.0, 25.0])
+
+        lengths = np.linalg.norm(lattice._lat[1:], axis=1)
+        assert np.all(np.abs(lengths - 25.0) < 3.0), f"|u|, |v| = {lengths}"
+
 
 class TestLatticeAtoms:
     """Test add_atoms method."""
@@ -160,74 +184,12 @@ class TestLatticeAtoms:
     @pytest.fixture
     def simple_lattice(self):
         """Create a fitted lattice with atoms without defined lattice vectors."""
-        # Create synthetic image
-        H, W = 100, 100
-        image = np.random.randn(H, W) * 0.1
-
-        # Add some peaks with random shifts
-        peaks = [
-            (25, 25),
-            (25, 50),
-            (25, 75),
-            (50, 25),
-            (50, 50),
-            (50, 75),
-            (75, 25),
-            (75, 50),
-            (75, 75),
-        ]
-        for y, x in peaks:
-            # Add random shift up to 3 pixels in each direction
-            y_shift = np.random.randint(-3, 4)
-            x_shift = np.random.randint(-3, 4)
-            y_shifted = y + y_shift
-            x_shifted = x + x_shift
-
-            yy, xx = np.ogrid[-10:11, -10:11]
-            peak = np.exp(-(xx**2 + yy**2) / 20.0)
-            y_start, y_end = max(0, y_shifted - 10), min(H, y_shifted + 11)
-            x_start, x_end = max(0, x_shifted - 10), min(W, x_shifted + 11)
-            peak_h, peak_w = y_end - y_start, x_end - x_start
-            image[y_start:y_end, x_start:x_end] += peak[:peak_h, :peak_w]
-
-        lattice = Lattice.from_data(image)
-
-        return lattice
+        return Lattice.from_data(_peak_grid_image(np.random.default_rng(0), max_shift=3))
 
     @pytest.fixture
     def fitted_lattice(self):
         """Create a fitted lattice with atoms."""
-        # Create synthetic image
-        H, W = 100, 100
-        image = np.random.randn(H, W) * 0.1
-
-        # Add some peaks with random shifts
-        peaks = [
-            (25, 25),
-            (25, 50),
-            (25, 75),
-            (50, 25),
-            (50, 50),
-            (50, 75),
-            (75, 25),
-            (75, 50),
-            (75, 75),
-        ]
-        for y, x in peaks:
-            # Add random shift up to 2 pixels in each direction
-            y_shift = np.random.randint(-2, 3)
-            x_shift = np.random.randint(-2, 3)
-            y_shifted = y + y_shift
-            x_shifted = x + x_shift
-
-            yy, xx = np.ogrid[-10:11, -10:11]
-            peak = np.exp(-(xx**2 + yy**2) / 20.0)
-            y_start, y_end = max(0, y_shifted - 10), min(H, y_shifted + 11)
-            x_start, x_end = max(0, x_shifted - 10), min(W, x_shifted + 11)
-            peak_h, peak_w = y_end - y_start, x_end - x_start
-            image[y_start:y_end, x_start:x_end] += peak[:peak_h, :peak_w]
-
-        lattice = Lattice.from_data(image)
+        lattice = Lattice.from_data(_peak_grid_image(np.random.default_rng(1), max_shift=2))
 
         # Define lattice vectors before adding atoms
         lattice.define_lattice_vectors(
@@ -297,6 +259,16 @@ class TestLatticeAtoms:
         with pytest.raises(ValueError, match="Lattice vectors have not been fitted"):
             lattice.add_atoms(positions_frac)
 
+    def test_add_atoms_collapsed_lattice_raises(self):
+        """A collapsed basis raises instead of allocating far more lattice points than pixels."""
+        lattice = Lattice.from_data(np.zeros((100, 100)))
+        lattice.define_lattice_vectors(
+            origin=[23.0, 24.0], u=[0.02, 0.0], v=[0.0, 25.0], refine_lattice=False
+        )
+
+        with pytest.raises(ValueError, match="collapsed or nearly parallel"):
+            lattice.add_atoms(np.array([[0.0, 0.0]]))
+
     def test_refine_atoms_chaining_and_plotting(self, fitted_lattice: Lattice):
         """Test refine_atoms can be called by chaining functions and default_plot is set to atoms."""
         positions_frac = np.array([[0.0, 0.0]])
@@ -313,6 +285,27 @@ class TestLatticeAtoms:
         """Test that refine_atoms raises error if add_atoms hasn't been called."""
         with pytest.raises(ValueError, match=r"No atoms to refine\. Call add_atoms\(\) first\."):
             fitted_lattice.refine_atoms()
+
+    def test_refine_atoms_patch_without_peak(self):
+        """refine_atoms fits a flat patch darker than its surroundings (empty bounds before)."""
+        image = np.ones((40, 40))
+        ii, jj = np.mgrid[:40, :40]
+        for x in (10, 30):
+            for y in (10, 30):
+                image[(ii - x) ** 2 + (jj - y) ** 2 <= 11**2] = 0.0
+        lattice = Lattice.from_data(image)
+        lattice.define_lattice_vectors(
+            origin=[10.0, 10.0], u=[20.0, 0.0], v=[0.0, 20.0], refine_lattice=False
+        )
+        lattice.add_atoms(np.array([[0.0, 0.0]]))
+        xy_start = lattice.atoms[0].select_fields("x", "y").numpy().copy()
+
+        lattice.refine_atoms()
+
+        # A flat patch has no gradient in x or y, so the centers stay put
+        xy_refined = lattice.atoms[0].select_fields("x", "y").numpy()
+        assert xy_start.shape[0] == 4
+        np.testing.assert_allclose(xy_refined, xy_start, atol=1e-6)
 
     def test_refine_atoms_internal_call(self, fitted_lattice: Lattice):
         """Test refine_atoms = True parameter in add_atoms"""
