@@ -42,6 +42,7 @@ from quantem.diffractive_imaging.direct_ptycho_utils import (
     preferred_float_dtype,
     regrid_vbf_stack,
     slice_depths,
+    thon_ring_scale_residuals,
     wdd_upsilon,
     woa_kernel_terms,
 )
@@ -1795,6 +1796,173 @@ class DirectPtychography(DirectPtychographyBase):
             print("Optimized state:\n\n", self.hyperparameter_state)
 
         self.reconstruct(verbose=False, **reconstruct_kwargs)
+
+        return self
+
+    def fit_scan_sampling(
+        self,
+        upsampling_factor: int | None = None,
+        frequency_band: tuple[float, float] | None = None,
+        scale_range: tuple[float, float] = (0.8, 1.25),
+        num_scales: int | None = None,
+        polynomial_order: int = 3,
+        max_batch_size: int | None = None,
+        apply: bool = True,
+        verbose=None,
+    ):
+        """
+        Match the scan step to the detector sampling, using the Thon rings of the parallax image.
+
+        The parallax image at frequency ``q`` comes from the two double overlaps of the
+        aperture, centred at ``+-q/2`` on the detector. Its Thon rings are drawn by the shifts
+        the alignment applies there, so they follow ``sin(chi(q))`` of the aberrations used to
+        align, not of the true ones. Two things break that: a scan step off by ``a_s`` and a
+        detector sampling off by ``a_f``. With these, the rings follow ``sin(chi(m q) / m)``,
+        where ``m = a_s a_f``, whatever the aberrations. This method fits ``m``, so it needs the
+        alignment only roughly right: on simulated cryo data, seeding ``C10`` 5% off moved the
+        fitted ``m`` by about 0.5%.
+
+        The shift fit returns the defocus scaled by ``a_s / a_f``. A reconstruction made with
+        it carries a leftover defocus of ``(1 - 1/m) C10``, so its transfer has zero crossings
+        that move with the defocus. Averaging particles from micrographs at different defocus
+        then cancels the signal at those frequencies (Li et al., bioRxiv 2026,
+        doi:10.64898/2026.02.21.707235). Iterative ptychography cannot detect it either,
+        since a strongly defocused probe's data barely depend on it.
+
+        Only the product is measurable here. The pixel size left after the fit is set by the
+        detector calibration, which a known lattice or a fit of a map to an atomic model
+        corrects.
+
+        Parameters
+        ----------
+        upsampling_factor : int, optional
+            Upsampling of the parallax image. The rings must lie below its Nyquist frequency.
+            A cryo scan with a step of tens of Angstrom and a micrometre of defocus needs about
+            four.
+        frequency_band : tuple of float, optional
+            ``(q_min, q_max)`` in inverse Angstrom. Defaults to the first ring's maximum for
+            the fitted ``C10``, up to the band limit ``2 alpha / lambda`` or 0.9 of the
+            Nyquist frequency, whichever is lower.
+        scale_range : tuple of float
+            Range of ``m`` to search.
+        num_scales : int, optional
+            Grid points over ``scale_range``. The default steps the outermost ring by
+            ``pi / 16``.
+        polynomial_order : int
+            Degree of the smooth background and envelope fitted under the rings.
+        max_batch_size : int, optional
+            Bright-field pixels processed at once.
+        apply : bool
+            Divide the scan sampling and every aberration magnitude ``C_nm`` by ``m``. This
+            leaves the parallax shifts in pixels unchanged.
+        verbose : bool, optional
+            Print the fitted factor.
+
+        Returns
+        -------
+        self
+            With ``m`` in ``scan_sampling_fit["scale"]``, and the residual at every
+            scale in ``scan_sampling_fit["residuals"]``.
+        """
+        if verbose is None:
+            verbose = self.verbose
+        upsampling_factor = 1 if upsampling_factor is None else math.ceil(upsampling_factor)
+
+        ctx = self._reconstruction_context(
+            None, None, upsampling_factor, None, "prlx", None, None, 12, True, False, False, False
+        )
+        sums = self._accumulate_kernel_sums(
+            ctx, slice_depths(1, device=self.device), "pure_phase", max_batch_size, verbose
+        )
+        image = torch.fft.ifft2(sums["phase"] * ctx["butterworth_env"]).real
+        window = torch.outer(
+            torch.hann_window(image.shape[0], periodic=False, dtype=image.dtype),
+            torch.hann_window(image.shape[1], periodic=False, dtype=image.dtype),
+        ).to(image.device)
+        amplitude = torch.fft.fft2((image - image.mean()) * window).abs()
+
+        aberrations = ctx["aberration_coefs"]
+        c10 = abs(float(aberrations.get("C10", 0.0)))
+        if frequency_band is None:
+            q_max = 0.9 * upsampling_factor / (2 * max(float(s) for s in self.scan_sampling))
+            band_limit = self._return_band_limit()
+            if band_limit is not None:
+                q_max = min(q_max, band_limit)
+            q_min = (2 * self.wavelength * c10) ** -0.5 if c10 > 0 else 0.1 * q_max
+            frequency_band = (q_min, q_max)
+        q_min, q_max = (float(q) for q in frequency_band)
+        if q_min >= q_max:
+            raise ValueError(
+                f"The band {q_min:.4g}-{q_max:.4g} 1/A is empty: the first Thon ring lies past "
+                "the Nyquist frequency or the band limit. Raise `upsampling_factor`."
+            )
+
+        # the outermost ring phase, which sets how finely m must be sampled
+        chi_max = math.pi * self.wavelength * c10 * q_max**2
+        if chi_max - math.pi * self.wavelength * c10 * q_min**2 < 2 * math.pi:
+            warnings.warn(
+                "Fewer than two Thon rings lie in the band, so the scan sampling is poorly "
+                "determined. Raise `upsampling_factor` or widen `frequency_band`.",
+                stacklevel=2,
+            )
+        low, high = scale_range
+        if num_scales is None:
+            step = math.pi / 16 / max(chi_max, 1.0)
+            num_scales = int(min(max(math.ceil((high - low) / step) + 1, 51), 4001))
+        scales = torch.linspace(low, high, num_scales, dtype=torch.float64)
+
+        residuals = thon_ring_scale_residuals(
+            amplitude,
+            ctx["qxa"],
+            ctx["qya"],
+            self.wavelength,
+            aberrations,
+            (q_min, q_max),
+            scales,
+            polynomial_order,
+        )
+
+        # parabola through the grid minimum and its neighbours
+        index = int(torch.argmin(residuals))
+        scale = float(scales[index])
+        if 0 < index < num_scales - 1:
+            left, mid, right = (float(r) for r in residuals[index - 1 : index + 2])
+            curvature = left - 2 * mid + right
+            if curvature > 0:
+                scale += 0.5 * (left - right) / curvature * float(scales[1] - scales[0])
+        else:
+            warnings.warn(
+                f"The best scale, {scale:.4f}, is at the edge of `scale_range`; widen it.",
+                stacklevel=2,
+            )
+
+        self.scan_sampling_fit = {
+            "scale": scale,
+            "scales": scales.numpy(),
+            "residuals": residuals.numpy(),
+            "frequency_band": (q_min, q_max),
+        }
+
+        if apply:
+            self.scan_sampling = tuple(float(s) / scale for s in self.scan_sampling)
+            state = self.hyperparameter_state
+            rescaled = {
+                key: value / scale
+                for key, value in state.current_aberrations().items()
+                if key.startswith("C")
+            }
+            state.optimized_aberrations.update(rescaled)
+            state.optimized_keys |= set(rescaled)
+
+        if verbose:
+            print(
+                f"Scan step x detector sampling is off by m = {scale:.4f}."
+                + (
+                    f" Scan sampling is now {tuple(round(s, 4) for s in self.scan_sampling)} A."
+                    if apply
+                    else ""
+                )
+            )
 
         return self
 
