@@ -18,6 +18,8 @@ from quantem.diffractive_imaging import DirectPtychography, OptimizationParamete
 from quantem.diffractive_imaging.complex_probe import spatial_frequencies
 
 from .conftest import (
+    CTF_ABERRATIONS,
+    CTF_RECIPROCAL_SAMPLING,
     CTF_SAMPLING,
     CTF_SCAN_SAMPLING,
     DECONVOLUTION_KERNELS,
@@ -472,6 +474,28 @@ class TestHyperparameterFitting:
         )
 
         assert np.allclose(from_initial, recon.obj)
+
+    def test_scan_sampling_from_thon_rings(self, ctf_scene):
+        """A scan step recorded 5% too large scales the shift-fitted aberrations by 1.05 and
+        the Thon rings of the parallax image by 1.05**2. The fit finds the 1.05 and divides
+        it out of the scan sampling and the aberrations."""
+        obj, _, probe, _, _ = ctf_scene
+        dataset = ctf_dataset4d(ctf_simulate(obj, probe, ctf_raster_positions()))
+        dataset.sampling = (1.05 * CTF_SCAN_SAMPLING,) * 2 + (CTF_RECIPROCAL_SAMPLING,) * 2
+        shift_fitted = {
+            key: 1.05 * value if key.startswith("C") else value
+            for key, value in CTF_ABERRATIONS.items()
+        }
+        recon = DirectPtychography.from_dataset4d(
+            dataset, edge_blend_pixels=0, **dict(ctf_kwargs(), aberration_coefs=shift_fitted)
+        )
+        recon.fit_scan_sampling(upsampling_factor=2, verbose=False)
+
+        assert recon.scan_sampling_fit["scale"] == pytest.approx(1.05, abs=0.01)
+        assert recon.scan_sampling[0] == pytest.approx(CTF_SCAN_SAMPLING, rel=0.01)
+        assert recon.hyperparameter_state.current_aberrations()["C10"] == pytest.approx(
+            CTF_ABERRATIONS["C10"], rel=0.01
+        )
 
 
 class TestLossFunctions:

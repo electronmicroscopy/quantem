@@ -19,6 +19,7 @@ from tqdm.auto import tqdm
 from quantem.core.utils.imaging_utils import cross_correlation_shift_torch
 from quantem.core.utils.validators import validate_tensor
 from quantem.diffractive_imaging.complex_probe import (
+    aberration_surface,
     aberration_surface_cartesian_basis,
     cartesian_to_polar_aberrations,
     overlap_terms,
@@ -579,6 +580,54 @@ def fit_aberrations_from_shifts(
         "phi12": phi12.item(),
         "rotation_angle": torch.rad2deg(rotation_rad).item(),
     }
+
+
+def thon_ring_scale_residuals(
+    amplitude_spectrum: torch.Tensor,
+    qxa: torch.Tensor,
+    qya: torch.Tensor,
+    wavelength: float,
+    aberration_coefs: dict,
+    frequency_band: tuple[float, float],
+    scales: torch.Tensor,
+    polynomial_order: int = 3,
+) -> torch.Tensor:
+    """How well Thon rings drawn at each frequency scale fit an amplitude spectrum.
+
+    At scale ``m`` the model is ``B(q) + E(q) sin^2(chi(m q) / m)``. ``chi`` is the even part
+    of the aberration surface, the part a power spectrum sees. The background ``B`` and
+    envelope ``E`` are Legendre polynomials in ``|q|`` of degree ``polynomial_order``, fitted
+    by least squares at every scale over the band ``q_min <= |q| <= q_max``.
+
+    Returns the residual sum of squares at each scale, ``(len(scales),)``. Its minimum is the
+    scale at which the rings line up.
+    """
+    q, theta = polar_coordinates(qxa, qya)
+    q_min, q_max = frequency_band
+    band = (q >= q_min) & (q <= q_max)
+
+    # a few hundred least-squares solves of eight columns: float64 on the CPU is fast enough
+    y = amplitude_spectrum[band].detach().cpu().double()
+    q = q[band].cpu().double()
+    theta = theta[band].cpu().double()
+    aberration_coefs = {key: float(value) for key, value in aberration_coefs.items()}
+    x = 2 * (q - q_min) / (q_max - q_min) - 1
+    smooth = torch.stack(
+        [torch.special.legendre_polynomial_p(x, n) for n in range(polynomial_order + 1)], -1
+    )
+
+    residuals = torch.empty(len(scales), dtype=torch.float64)
+    for index, scale in enumerate(scales.tolist()):
+        alpha = scale * q * wavelength
+        chi = 0.5 * (
+            aberration_surface(alpha, theta, wavelength, aberration_coefs)
+            + aberration_surface(alpha, theta + math.pi, wavelength, aberration_coefs)
+        )
+        rings = torch.sin(chi / scale).square()
+        design = torch.cat((smooth, smooth * rings[:, None]), -1)
+        coefficients = torch.linalg.lstsq(design, y[:, None]).solution
+        residuals[index] = (y - (design @ coefficients)[:, 0]).square().sum()
+    return residuals
 
 
 def fit_aberrations_from_probe(
