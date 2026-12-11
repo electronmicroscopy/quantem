@@ -111,19 +111,18 @@ class Siren(nn.Module):
         self.net = nn.Sequential(*net_list)
 
         if self.winner_initialization:
-            if type(self.winner_initialization) is int:
-                rng = torch.Generator()
-                rng.manual_seed(self.winner_initialization)
-            else:
-                rng = torch.Generator()
-                rng.manual_seed(42)
+            # The WINNER noise is drawn from its own generator, so it is the same for every
+            # global torch seed; the base SIREN weights above still follow the global seed.
+            seed = self.winner_initialization if type(self.winner_initialization) is int else 42
+            rng = torch.Generator().manual_seed(seed)
             with torch.no_grad():
-                self.net[0].linear.weight += (  # type: ignore[reportAttributeAccessIssue]
-                    torch.randn_like(self.net[0].linear.weight) * 5 / self.first_omega_0  # type:ignore
-                )
-                self.net[1].linear.weight += (  # type: ignore[reportAttributeAccessIssue]
-                    torch.randn_like(self.net[1].linear.weight) * 0.1 / self.hidden_omega_0  # type:ignore
-                )
+                for layer, scale in (
+                    (self.net[0], 5 / self.first_omega_0),
+                    (self.net[1], 0.1 / self.hidden_omega_0),
+                ):
+                    w = layer.linear.weight  # type: ignore[reportAttributeAccessIssue]
+                    noise = torch.randn(w.shape, generator=rng, dtype=w.dtype, device="cpu")
+                    w += noise.to(w.device) * scale
 
     def forward(self, coords: torch.Tensor) -> torch.Tensor:
         output = self.net(coords)
