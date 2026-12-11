@@ -2,6 +2,7 @@
 
 import os
 import shutil
+from pathlib import Path
 from zipfile import ZipFile
 
 import numpy as np
@@ -30,14 +31,16 @@ def test_load_direct_and_one_level_down(saved):
 
 
 def test_load_zip_with_wrapper_folder(saved, tmp_path):
-    # an operating-system zip wraps the contents in a folder
-    zpath = tmp_path / "wrapped.zip"
-    with ZipFile(zpath, "w") as zf:
-        for root, _, files in os.walk(saved):
-            for f in files:
-                full = os.path.join(root, f)
-                zf.write(full, os.path.relpath(full, saved.parent))
-    _check(load(zpath))
+    # an operating-system zip wraps the contents in a folder; `tar -a` starts names with ./
+    for prefix in ("", "./"):
+        zpath = tmp_path / "wrapped.zip"
+        with ZipFile(zpath, "w") as zf:
+            for root, _, files in os.walk(saved):
+                for f in files:
+                    full = os.path.join(root, f)
+                    name = prefix + os.path.relpath(full, saved.parent)
+                    zf.writestr(name, Path(full).read_bytes())  # write() would drop ./
+        _check(load(zpath))
 
 
 def test_load_ignores_stray_root_metadata(saved):
