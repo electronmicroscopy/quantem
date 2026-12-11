@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+import torch
 
 from quantem.core.io import file_readers
 from quantem.core.io.file_readers import _resolve_rsciio_plugin, read_4dstem
@@ -91,3 +92,27 @@ def test_read_4dstem_rejects_bad_scan_axis(monkeypatch):
     for scan_axis in (2, -1):
         with pytest.raises(ValueError, match="scan_axis must be 0 or 1"):
             read_4dstem("stack.fake", scan_length=2, scan_axis=scan_axis)
+
+
+def _write_mib(path, frames):
+    """Write (n, ny, nx) frames as a single-chip 16-bit Quantum Detectors MIB file."""
+    n, ny, nx = frames.shape
+    with open(path, "wb") as f:
+        for i, frame in enumerate(frames):
+            fields = ["MQ1", f"{i + 1:06d}", "00384", "01", f"{nx:04d}", f"{ny:04d}", "U16"]
+            fields += ["   1x1", "01", "2024-01-01 00:00:00.000000", "0.001000", "0", "0", "0"]
+            fields += ["2024-01-01T00:00:00.000000000Z", "1000000ns", "0", ""]
+            f.write(",".join(fields).encode().ljust(384) + frame.astype(">u2").tobytes())
+
+
+def test_read_4dstem_mib_from_path_is_torch_ready(tmp_path):
+    # MIB pixels are big-endian, and the reader only accepted str paths
+    frames = np.random.default_rng(0).integers(0, 4000, size=(6, 4, 5), dtype=np.uint16)
+    path = tmp_path / "scan.mib"
+    _write_mib(path, frames)
+
+    ds = read_4dstem(path, navigation_shape=(3, 2))
+
+    # the reader flips the detector y axis
+    expected = frames.reshape(2, 3, 4, 5)[:, :, ::-1]
+    assert np.array_equal(torch.from_numpy(ds.array).numpy(), expected)
