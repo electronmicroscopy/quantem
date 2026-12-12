@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import torch
 
-from quantem.core.datastructures import Dataset2d, Dataset3d
+from quantem.core.datastructures import Dataset2d, Dataset3d, Dataset4d
 from quantem.core.io.serialize import load
 from quantem.core.utils.utils import electron_wavelength_angstrom, to_numpy
 from quantem.diffractive_imaging import DirectPtychography, OptimizationParameter
@@ -527,6 +527,41 @@ class TestHyperparameterFitting:
         assert fitted["C12"] == pytest.approx(aberrations["C12"], rel=0.02)
         assert fitted["C30"] == 1e5
         assert state.current_rotation_angle() == pytest.approx(0.0, abs=0.1)
+
+    def test_ronchigram_alignment_and_scan_steps(self):
+        """Steps recorded 5% too large along scan axis 0, and a defocus 20% low. The shadow
+        image moves about six detector pixels a step, which gives the alignment, and its
+        rings give the true steps. The detector is 60 pixels across, enough to resolve the
+        rings across a bright-field disk 48 pixels across. Without the step fit, C10 comes
+        out 3% high and C12 a third high."""
+        aberrations = {"C10": 300.0, "C12": 22.5, "phi12": np.deg2rad(11)}
+        n, crop = 96, 30
+        _, probe = ctf_probe(aberrations, n=n)
+        axis = np.arange(0.0, 192, 6)
+        positions = np.stack(np.meshgrid(axis, axis, indexing="ij"), -1).reshape(-1, 2)
+        intensities = ctf_simulate(np.exp(1j * white_noise_object_2D(n=192)), probe, positions)
+        intensities = np.fft.fftshift(intensities, axes=(-2, -1))[
+            :, n // 2 - crop : n // 2 + crop, n // 2 - crop : n // 2 + crop
+        ]
+        step = 6 * CTF_SAMPLING
+        detector_sampling = 1 / (n * CTF_SAMPLING)
+        dataset = Dataset4d.from_array(
+            intensities.reshape(len(axis), len(axis), 2 * crop, 2 * crop),
+            name="shadow images",
+            sampling=(1.05 * step, step, detector_sampling, detector_sampling),
+            units=("A", "A", "A^-1", "A^-1"),
+        )
+        recon = DirectPtychography.from_dataset4d(
+            dataset, edge_blend_pixels=0, **dict(ctf_kwargs(), aberration_coefs={"C10": 240.0})
+        )
+        recon.fit_hyperparameters_ronchigram(fit_scan_steps=True, verbose=False)
+
+        assert recon.scan_sampling == pytest.approx((step, step), rel=0.005)
+        state = recon.hyperparameter_state
+        fitted = state.current_aberrations()
+        assert fitted["C10"] == pytest.approx(aberrations["C10"], rel=0.01)
+        assert fitted["C12"] == pytest.approx(aberrations["C12"], rel=0.02)
+        assert state.current_rotation_angle() == pytest.approx(0.0, abs=0.2)
 
 
 class TestLossFunctions:
