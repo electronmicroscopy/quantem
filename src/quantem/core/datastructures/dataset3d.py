@@ -7,13 +7,11 @@ from matplotlib.figure import Figure
 from numpy.typing import NDArray
 
 from quantem.core.datastructures.dataset import Dataset
+from quantem.core.datastructures.dataset2d import Dataset2d
 from quantem.core.utils.validators import ensure_valid_array
 from quantem.core.visualization import show_2d
 from quantem.core.visualization.custom_normalizations import NormalizationConfig
-from quantem.core.visualization.visualization_utils import (
-    ScalebarConfig,
-    _fill_scalebar_calibration,
-)
+from quantem.core.visualization.visualization_utils import ScalebarConfig
 
 # show_2d keywords that set the normalization; same_scale leaves them alone
 _NORM_KEYS = ("norm", *(f.name for f in fields(NormalizationConfig)))
@@ -332,7 +330,8 @@ class Dataset3d(Dataset):
         # Build grid
         n_frames = len(frame_idx)
         ncols = min(ncols, n_frames)  # Don't create more columns than frames
-        images = [self.array[i] for i in frame_idx]
+        # Dataset2d frames, so show_2d takes the scale bar calibration from them
+        images: list = [self[i] for i in frame_idx]
         labels = [
             f"Frame {i}" if title_prefix is None else f"{title_prefix} {i}" for i in frame_idx
         ]
@@ -340,7 +339,10 @@ class Dataset3d(Dataset):
         remainder = n_frames % ncols
         pad_count = 0 if remainder == 0 else ncols - remainder
         if pad_count > 0:
-            images.extend([np.zeros_like(self.array[0])] * pad_count)
+            blank = Dataset2d.from_array(
+                np.zeros_like(self.array[0]), sampling=self.sampling[1:], units=self.units[1:]
+            )
+            images.extend([blank] * pad_count)
             labels.extend([""] * pad_count)
         image_grid = [images[i : i + ncols] for i in range(0, len(images), ncols)]
         label_grid = [labels[i : i + ncols] for i in range(0, len(labels), ncols)]
@@ -349,12 +351,8 @@ class Dataset3d(Dataset):
             and not np.iscomplexobj(self.array)
             and not any(key in kwargs for key in _NORM_KEYS)
         ):
-            vmin, vmax = np.nanquantile(np.stack(images[:n_frames]), [0.02, 0.98])
+            vmin, vmax = np.nanquantile(self.array[frame_idx], [0.02, 0.98])
             kwargs["vmin"], kwargs["vmax"] = float(vmin), float(vmax)
-        # the frames go to show_2d as plain arrays, so carry the calibration
-        scalebar = _fill_scalebar_calibration(
-            scalebar, float(self.sampling[-1]), str(self.units[-1])
-        )
         fig, axes = show_2d(image_grid, scalebar=scalebar, title=label_grid, **kwargs)
         if pad_count > 0:
             for ax in np.array(axes).flat[-pad_count:]:
