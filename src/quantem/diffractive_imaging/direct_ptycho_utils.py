@@ -582,49 +582,59 @@ def fit_aberrations_from_shifts(
     }
 
 
-def thon_ring_scale_residuals(
+def quadratic_aberration_form(aberration_coefs: dict, wavelength: float) -> torch.Tensor:
+    """The ``(2, 2)`` matrix ``H`` with ``chi(q) = pi lambda q^T H q`` for ``C10``, ``C12`` and
+    ``phi12``, in the frame of the ``(qx, qy)`` grids. Other coefficients are ignored."""
+    coefs = {key: float(aberration_coefs.get(key, 0.0)) for key in ("C10", "C12", "phi12")}
+    qx = torch.tensor([1.0, 0.0, 1.0], dtype=torch.float64)
+    qy = torch.tensor([0.0, 1.0, 1.0], dtype=torch.float64)
+    q, theta = polar_coordinates(qx, qy)
+    h = aberration_surface(q * wavelength, theta, wavelength, coefs) / (math.pi * wavelength)
+    off_diagonal = (h[2] - h[0] - h[1]) / 2
+    return torch.stack((torch.stack((h[0], off_diagonal)), torch.stack((off_diagonal, h[1]))))
+
+
+def thon_ring_residuals(
     amplitude_spectrum: torch.Tensor,
     qxa: torch.Tensor,
     qya: torch.Tensor,
     wavelength: float,
-    aberration_coefs: dict,
+    ring_forms: torch.Tensor,
     frequency_band: tuple[float, float],
-    scales: torch.Tensor,
     polynomial_order: int = 3,
 ) -> torch.Tensor:
-    """How well Thon rings drawn at each frequency scale fit an amplitude spectrum.
+    """How well Thon rings of each quadratic phase fit an amplitude spectrum.
 
-    At scale ``m`` the model is ``B(q) + E(q) sin^2(chi(m q) / m)``. ``chi`` is the even part
-    of the aberration surface, the part a power spectrum sees. The background ``B`` and
-    envelope ``E`` are Legendre polynomials in ``|q|`` of degree ``polynomial_order``, fitted
-    by least squares at every scale over the band ``q_min <= |q| <= q_max``.
+    For each ``(2, 2)`` matrix ``D`` in ``ring_forms`` the model is
+    ``B(|q|) + E(|q|) sin^2(pi lambda q^T D q)``. The background ``B`` and envelope ``E`` are
+    Legendre polynomials in ``|q|`` of degree ``polynomial_order``, fitted by least squares
+    over the band ``q_min <= |q| <= q_max``.
 
-    Returns the residual sum of squares at each scale, ``(len(scales),)``. Its minimum is the
-    scale at which the rings line up.
+    Returns the residual sum of squares for each form, ``(len(ring_forms),)``. Its minimum is
+    the form whose rings line up with the spectrum's.
     """
-    q, theta = polar_coordinates(qxa, qya)
+    q = torch.sqrt(qxa.square() + qya.square())
     q_min, q_max = frequency_band
     band = (q >= q_min) & (q <= q_max)
 
     # a few hundred least-squares solves of eight columns: float64 on the CPU is fast enough
     y = amplitude_spectrum[band].detach().cpu().double()
     q = q[band].cpu().double()
-    theta = theta[band].cpu().double()
-    aberration_coefs = {key: float(value) for key, value in aberration_coefs.items()}
+    quadratic = (
+        torch.stack((qxa[band].square(), 2 * qxa[band] * qya[band], qya[band].square()), -1)
+        .cpu()
+        .double()
+    )
     x = 2 * (q - q_min) / (q_max - q_min) - 1
     smooth = torch.stack(
         [torch.special.legendre_polynomial_p(x, n) for n in range(polynomial_order + 1)], -1
     )
 
-    residuals = torch.empty(len(scales), dtype=torch.float64)
-    for index, scale in enumerate(scales.tolist()):
-        alpha = scale * q * wavelength
-        chi = 0.5 * (
-            aberration_surface(alpha, theta, wavelength, aberration_coefs)
-            + aberration_surface(alpha, theta + math.pi, wavelength, aberration_coefs)
-        )
-        rings = torch.sin(chi / scale).square()
-        design = torch.cat((smooth, smooth * rings[:, None]), -1)
+    ring_forms = torch.as_tensor(ring_forms, dtype=torch.float64).reshape(-1, 2, 2)
+    residuals = torch.empty(len(ring_forms), dtype=torch.float64)
+    for index, form in enumerate(ring_forms):
+        chi = math.pi * wavelength * quadratic @ torch.stack((form[0, 0], form[0, 1], form[1, 1]))
+        design = torch.cat((smooth, smooth * torch.sin(chi).square()[:, None]), -1)
         coefficients = torch.linalg.lstsq(design, y[:, None]).solution
         residuals[index] = (y - (design @ coefficients)[:, 0]).square().sum()
     return residuals

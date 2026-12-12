@@ -40,9 +40,10 @@ from quantem.diffractive_imaging.direct_ptycho_utils import (
     build_vbf_stack_from_dataset4d,
     fit_aberrations_from_shifts,
     preferred_float_dtype,
+    quadratic_aberration_form,
     regrid_vbf_stack,
     slice_depths,
-    thon_ring_scale_residuals,
+    thon_ring_residuals,
     wdd_upsilon,
     woa_kernel_terms,
 )
@@ -1821,23 +1822,31 @@ class DirectPtychography(DirectPtychographyBase):
         verbose=None,
     ):
         """
-        Match the scan step to the detector sampling, using the Thon rings of the parallax image.
+        Fit the scan steps against the detector sampling, using the Thon rings of the parallax
+        image.
 
         The parallax image at frequency ``q`` comes from the two double overlaps of the
         aperture, centred at ``+-q/2`` on the detector. Its Thon rings are drawn by the shifts
         the alignment applies there, so they follow ``sin(chi(q))`` of the aberrations used to
         align, not of the true ones. Two things break that: a scan step off by ``a_s`` and a
-        detector sampling off by ``a_f``. With these, the rings follow ``sin(chi(m q) / m)``,
-        where ``m = a_s a_f``, whatever the aberrations. This method fits ``m``, so it needs the
-        alignment only roughly right: on simulated cryo data, seeding ``C10`` 5% off moved the
-        fitted ``m`` by about 0.5%.
+        detector sampling off by ``a_f``. With these, the rings follow ``sin(m chi(q))``, where
+        ``m = a_s a_f``, whatever the aberrations. This method fits ``m``.
+
+        The alignment has to be close enough that the rings survive: ``C10`` and ``C12``
+        within about 5% and the rotation within a few degrees. On simulated cryo data a seed
+        10% below the true defocus moved ``m`` by 0.5%, and one 10% above failed. Fit them
+        first with :meth:`fit_hyperparameters_gradient`, since at cryo doses the per-image
+        shift fit of :meth:`fit_hyperparameters_cross_correlation` often landed outside that
+        range. The image is aligned with ``C10``, ``C12`` and ``phi12`` only. Higher-order
+        shifts vary across the double overlaps, so their rings do not follow ``chi``, and
+        aligning a simulation with its spherical aberration biased ``m`` by 1 to 2%.
 
         The shift fit returns the defocus scaled by ``a_s / a_f``. A reconstruction made with
         it carries a leftover defocus of ``(1 - 1/m) C10``, so its transfer has zero crossings
         that move with the defocus. Averaging particles from micrographs at different defocus
-        then cancels the signal at those frequencies (Li et al., bioRxiv 2026,
-        doi:10.64898/2026.02.21.707235). Iterative ptychography cannot detect it either,
-        since a strongly defocused probe's data barely depend on it.
+        then cancels the signal at those frequencies (Li et al., Ultramicroscopy 287, 114445,
+        2026). Iterative ptychography cannot detect it either, since a strongly defocused
+        probe's data barely depend on it.
 
         Only the product is measurable here. The pixel size left after the fit is set by the
         detector calibration, which a known lattice or a fit of a map to an atomic model
@@ -1846,9 +1855,9 @@ class DirectPtychography(DirectPtychographyBase):
         Parameters
         ----------
         upsampling_factor : int, optional
-            Upsampling of the parallax image. The rings must lie below its Nyquist frequency.
-            A cryo scan with a step of tens of Angstrom and a micrometre of defocus needs about
-            four.
+            Upsampling of the parallax image. The rings must lie below its Nyquist frequency,
+            and the fit improves with every ring in the band, so bring ``u / (2 step)`` near
+            ``alpha / lambda``: about eight for a 20 A step at 4 mrad and 300 kV.
         frequency_band : tuple of float, optional
             ``(q_min, q_max)`` in inverse Angstrom. Defaults to the first ring's maximum for
             the fitted ``C10``, up to the band limit ``2 alpha / lambda`` or 0.9 of the
@@ -1863,23 +1872,42 @@ class DirectPtychography(DirectPtychographyBase):
         max_batch_size : int, optional
             Bright-field pixels processed at once.
         apply : bool
-            Divide the scan sampling and every aberration magnitude ``C_nm`` by ``m``. This
-            leaves the parallax shifts in pixels unchanged.
+            Divide the scan sampling by ``m`` and refit ``C10``, ``C12``, ``phi12`` and the
+            rotation so that the parallax shifts in pixels are unchanged. Other fitted
+            aberrations are divided by ``m``, and aberrations that were set rather than fitted
+            are kept.
         verbose : bool, optional
             Print the fitted factor.
 
         Returns
         -------
         self
-            With ``m`` in ``scan_sampling_fit["scale"]``, and the residual at every
-            scale in ``scan_sampling_fit["residuals"]``.
+            With ``m`` in ``scan_sampling_fit["scale"]``, and the residual at every scale in
+            ``scan_sampling_fit["residuals"]``.
         """
         if verbose is None:
             verbose = self.verbose
         upsampling_factor = 1 if upsampling_factor is None else math.ceil(upsampling_factor)
+        state = self.hyperparameter_state
+        current = state.current_aberrations()
+        quadratic = {key: float(current.get(key, 0.0)) for key in ("C10", "C12", "phi12")}
+        higher_order = {
+            key: 0.0 for key in current if key.startswith("C") and key not in ("C10", "C12")
+        }
 
         ctx = self._reconstruction_context(
-            None, None, upsampling_factor, None, "prlx", None, None, 12, True, False, False, False
+            bf_mask=None,
+            override_aberration_coefs=higher_order,
+            upsampling_factor=upsampling_factor,
+            override_rotation_angle=None,
+            deconvolution_kernel="prlx",
+            q_highpass=None,
+            q_lowpass=None,
+            butterworth_order=12,
+            band_limit=True,
+            parallax_flip_phase=False,
+            verbose=False,
+            use_initial_state=False,
         )
         sums = self._accumulate_kernel_sums(
             ctx, slice_depths(1, device=self.device), "pure_phase", max_batch_size, verbose
@@ -1891,8 +1919,11 @@ class DirectPtychography(DirectPtychographyBase):
         ).to(image.device)
         amplitude = torch.fft.fft2((image - image.mean()) * window).abs()
 
-        aberrations = ctx["aberration_coefs"]
-        c10 = abs(float(aberrations.get("C10", 0.0)))
+        form = quadratic_aberration_form(quadratic, self.wavelength)
+        defocus = float(torch.linalg.eigvalsh(form).abs().max())
+        if defocus == 0:
+            raise ValueError("The rings are drawn by C10 and C12, which are both zero.")
+        c10 = abs(quadratic["C10"])
         if frequency_band is None:
             q_max = 0.9 * upsampling_factor / (2 * max(float(s) for s in self.scan_sampling))
             band_limit = self._return_band_limit()
@@ -1908,8 +1939,8 @@ class DirectPtychography(DirectPtychographyBase):
             )
 
         # the outermost ring phase, which sets how finely m must be sampled
-        chi_max = math.pi * self.wavelength * c10 * q_max**2
-        if chi_max - math.pi * self.wavelength * c10 * q_min**2 < 2 * math.pi:
+        chi_max = math.pi * self.wavelength * defocus * q_max**2
+        if chi_max - math.pi * self.wavelength * defocus * q_min**2 < 2 * math.pi:
             warnings.warn(
                 "Fewer than two Thon rings lie in the band, so the scan sampling is poorly "
                 "determined. Raise `upsampling_factor` or widen `frequency_band`.",
@@ -1921,16 +1952,18 @@ class DirectPtychography(DirectPtychographyBase):
             num_scales = int(min(max(math.ceil((high - low) / step) + 1, 51), 4001))
         scales = torch.linspace(low, high, num_scales, dtype=torch.float64)
 
-        residuals = thon_ring_scale_residuals(
-            amplitude,
-            ctx["qxa"],
-            ctx["qya"],
-            self.wavelength,
-            aberrations,
-            (q_min, q_max),
-            scales,
-            polynomial_order,
-        )
+        def residuals_of(forms):
+            return thon_ring_residuals(
+                amplitude,
+                ctx["qxa"],
+                ctx["qya"],
+                self.wavelength,
+                forms,
+                (q_min, q_max),
+                polynomial_order,
+            )
+
+        residuals = residuals_of(scales[:, None, None] * form)
 
         # parabola through the grid minimum and its neighbours
         index = int(torch.argmin(residuals))
@@ -1954,15 +1987,32 @@ class DirectPtychography(DirectPtychographyBase):
         }
 
         if apply:
-            self.scan_sampling = tuple(float(s) / scale for s in self.scan_sampling)
-            state = self.hyperparameter_state
-            rescaled = {
-                key: value / scale
-                for key, value in state.current_aberrations().items()
-                if key.startswith("C")
-            }
-            state.optimized_aberrations.update(rescaled)
-            state.optimized_keys |= set(rescaled)
+            # keep the parallax shifts in pixels, and so the alignment, at the new sampling
+            recorded = torch.tensor([float(s) for s in self.scan_sampling], dtype=torch.float64)
+            steps = recorded / scale
+            rotation_angle = state.current_rotation_angle()
+            shifts = self._return_lateral_shifts(rotation_angle, quadratic, self.bf_mask)
+            shifts = shifts / torch.as_tensor(recorded, dtype=shifts.dtype, device=shifts.device)
+            shifts = shifts * torch.as_tensor(steps, dtype=shifts.dtype, device=shifts.device)
+            refit = fit_aberrations_from_shifts(
+                shifts,
+                self.bf_mask,
+                self.wavelength,
+                self.gpts,
+                self.sampling,
+                reference_rotation=rotation_angle,
+            )
+            state.optimized_rotation_angle = refit.pop("rotation_angle")
+            refit.update(
+                {
+                    key: current[key] / scale
+                    for key in state.optimized_keys
+                    if key.startswith("C") and key not in refit
+                }
+            )
+            state.optimized_aberrations.update(refit)
+            state.optimized_keys |= set(refit) | {"rotation_angle"}
+            self.scan_sampling = tuple(float(s) for s in steps)
 
         if verbose:
             print(
