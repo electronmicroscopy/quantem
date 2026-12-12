@@ -1,5 +1,7 @@
 """Tests for Dataset3d.show() frame selection logic."""
 
+import warnings
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
@@ -88,3 +90,18 @@ class TestShowFrameSelection:
                 ({"start": 9, "step": -1, "max": 3}, [9, 8, 7]),
             ],
         )
+
+
+def test_scalebar_uses_frame_calibration():
+    calibrated = Dataset3d.from_array(
+        np.random.rand(3, 8, 8), sampling=(1, 5.0, 5.0), units=["index", "nm", "nm"]
+    )
+    uncalibrated = Dataset3d.from_array(np.random.rand(3, 8, 8))
+    for dataset, unit in ((calibrated, "nm"), (uncalibrated, "pixels")):
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            fig, axs = dataset.show(scalebar=True, ncols=2, returnfig=True)
+        labels = [t.get_text() for t in axs.flat[0].artists[-1].findobj(plt.Text)]
+        assert any(unit in t for t in labels), (unit, labels)
+        assert not any("plain array" in str(w.message) for w in record), unit
+        plt.close(fig)

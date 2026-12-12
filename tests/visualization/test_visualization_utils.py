@@ -99,19 +99,27 @@ class TestScalebar:
 
     def test_add_scalebar_to_ax(self, mock_fig_ax):
         fig, ax = mock_fig_ax
-        add_scalebar_to_ax(
-            ax,
-            array_size=100,
-            sampling=1.0,
-            length_units=10.0,
-            units="nm",
-            width_px=1,
-            pad_px=0.5,
-            color="white",
-            loc="lower right",
-        )
-        # Check if scalebar was added (this is a bit tricky to test directly)
-        assert len(ax.artists) > 0
+        ax.imshow(np.zeros((100, 100)))
+        add_scalebar_to_ax(ax, 100, 1.0, 10.0, "nm", 0.4, 5, "white", "lower right")
+        fig.canvas.draw()
+        bar, axes_box = ax.artists[-1].get_window_extent(), ax.get_window_extent()
+        screen_px = axes_box.width / 100
+        assert (axes_box.x1 - bar.x1) / screen_px == pytest.approx(5, abs=0.05), "pad_px in px"
+        assert (bar.y0 - axes_box.y0) / screen_px == pytest.approx(5, abs=0.05), "pad_px in px"
+        assert ax.artists[-1].size_bar.get_children()[0].get_height() == pytest.approx(0.4)
+        with pytest.warns(UserWarning, match="display_units='nm' ignored"):
+            add_scalebar_to_ax(
+                ax,
+                100,
+                1.0,
+                None,
+                "pixels",
+                None,
+                None,
+                "white",
+                "lower right",
+                display_units="nm",
+            )
 
 
 class TestColorbars:

@@ -1,3 +1,5 @@
+import warnings
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
@@ -5,6 +7,7 @@ from matplotlib import colormaps
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 
+from quantem.core.datastructures import Dataset2d
 from quantem.core.visualization.custom_normalizations import NormalizationConfig
 from quantem.core.visualization.visualization import (
     _normalize_show_input_to_grid,
@@ -133,3 +136,15 @@ class TestShow2DMain:
     def test_show_2d_with_invalid_figax_shape(self, sample_arrays, mock_fig_ax):
         with pytest.raises(ValueError):
             show_2d(sample_arrays, figax=mock_fig_ax)
+
+    def test_show_2d_warns_for_uncalibrated_scalebar(self, sample_array):
+        with pytest.warns(UserWarning, match="plain array") as record:
+            fig, _ = show_2d(sample_array, scalebar=True)
+        plt.close(fig)
+        warning = next(w for w in record if "plain array" in str(w.message))
+        assert warning.filename == __file__, "the warning points at the caller's line"
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            fig, _ = show_2d(Dataset2d.from_array(sample_array), scalebar=True)
+        plt.close(fig)
+        assert not any("plain array" in str(w.message) for w in record)
