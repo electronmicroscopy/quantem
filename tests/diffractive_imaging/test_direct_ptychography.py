@@ -18,7 +18,6 @@ from quantem.diffractive_imaging import DirectPtychography, OptimizationParamete
 from quantem.diffractive_imaging.complex_probe import spatial_frequencies
 
 from .conftest import (
-    CTF_ABERRATIONS,
     CTF_RECIPROCAL_SAMPLING,
     CTF_SAMPLING,
     CTF_SCAN_SAMPLING,
@@ -44,6 +43,7 @@ from .conftest import (
     ctf_dataset4d,
     ctf_jittered_positions,
     ctf_kwargs,
+    ctf_probe,
     ctf_radial_correlation,
     ctf_raster_positions,
     ctf_simulate,
@@ -475,27 +475,58 @@ class TestHyperparameterFitting:
 
         assert np.allclose(from_initial, recon.obj)
 
-    def test_scan_sampling_from_thon_rings(self, ctf_scene):
-        """A scan step recorded 5% too large scales the shift-fitted aberrations by 1.05 and
-        the Thon rings of the parallax image by 1.05**2. The fit finds the 1.05 and divides
-        it out of the scan sampling and the aberrations."""
-        obj, _, probe, _, _ = ctf_scene
-        dataset = ctf_dataset4d(ctf_simulate(obj, probe, ctf_raster_positions()))
-        dataset.sampling = (1.05 * CTF_SCAN_SAMPLING,) * 2 + (CTF_RECIPROCAL_SAMPLING,) * 2
-        shift_fitted = {
-            key: 1.05 * value if key.startswith("C") else value
-            for key, value in CTF_ABERRATIONS.items()
-        }
-        recon = DirectPtychography.from_dataset4d(
-            dataset, edge_blend_pixels=0, **dict(ctf_kwargs(), aberration_coefs=shift_fitted)
-        )
-        recon.fit_scan_sampling(upsampling_factor=2, verbose=False)
+    def test_scan_sampling_from_thon_rings(self):
+        """Steps recorded 5% too large along scan axis 0 and right along axis 1. A shift fit
+        at the recorded steps keeps the true shifts in pixels, which adds a false astigmatism
+        and turns the Thon rings of the parallax image into a stretched ellipse. The fit
+        recovers both steps and the true aberrations, and leaves alone a spherical
+        aberration that was set rather than fitted. The object is three probe windows wide,
+        which gives about ten rings with five pixels or more per ring."""
+        from quantem.diffractive_imaging.direct_ptycho_utils import fit_aberrations_from_shifts
 
-        assert recon.scan_sampling_fit["scale"] == pytest.approx(1.05, abs=0.01)
-        assert recon.scan_sampling[0] == pytest.approx(CTF_SCAN_SAMPLING, rel=0.01)
-        assert recon.hyperparameter_state.current_aberrations()["C10"] == pytest.approx(
-            CTF_ABERRATIONS["C10"], rel=0.01
+        aberrations = {"C10": 120.0, "C12": 20.0, "phi12": np.deg2rad(11)}
+        _, probe = ctf_probe(aberrations)
+        axis = np.arange(0.0, 192, 4)
+        positions = np.stack(np.meshgrid(axis, axis, indexing="ij"), -1).reshape(-1, 2)
+        dataset = ctf_dataset4d(
+            ctf_simulate(np.exp(1j * white_noise_object_2D(n=192)), probe, positions)
         )
+        step = 4 * CTF_SAMPLING
+        recorded = (1.05 * step, step)
+
+        dataset.sampling = (step, step, CTF_RECIPROCAL_SAMPLING, CTF_RECIPROCAL_SAMPLING)
+        truth = DirectPtychography.from_dataset4d(
+            dataset, edge_blend_pixels=0, **dict(ctf_kwargs(), aberration_coefs=aberrations)
+        )
+        shifts = truth._return_lateral_shifts(0.0, aberrations, truth.bf_mask) / step
+        shift_fitted = fit_aberrations_from_shifts(
+            shifts * torch.tensor(recorded, dtype=shifts.dtype),
+            truth.bf_mask,
+            truth.wavelength,
+            truth.gpts,
+            truth.sampling,
+        )
+        rotation_angle = shift_fitted.pop("rotation_angle")
+
+        dataset.sampling = recorded + (CTF_RECIPROCAL_SAMPLING, CTF_RECIPROCAL_SAMPLING)
+        recon = DirectPtychography.from_dataset4d(
+            dataset,
+            edge_blend_pixels=0,
+            **dict(
+                ctf_kwargs(),
+                aberration_coefs={**shift_fitted, "C30": 1e5},
+                rotation_angle=rotation_angle,
+            ),
+        )
+        recon.fit_scan_sampling(upsampling_factor=4, anisotropic=True, verbose=False)
+
+        assert recon.scan_sampling == pytest.approx((step, step), rel=0.005)
+        state = recon.hyperparameter_state
+        fitted = state.current_aberrations()
+        assert fitted["C10"] == pytest.approx(aberrations["C10"], rel=0.005)
+        assert fitted["C12"] == pytest.approx(aberrations["C12"], rel=0.02)
+        assert fitted["C30"] == 1e5
+        assert state.current_rotation_angle() == pytest.approx(0.0, abs=0.1)
 
 
 class TestLossFunctions:

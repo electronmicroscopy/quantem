@@ -412,15 +412,18 @@ def ctf_jittered_positions(amplitude_scan_px: float, seed: int = 1) -> np.ndarra
 
 
 def ctf_simulate(complex_obj: np.ndarray, probe: np.ndarray, positions_px: np.ndarray):
-    """``(N_pos, n, n)`` intensities, using the Fourier shift theorem off-lattice."""
+    """``(N_pos, n, n)`` intensities, using the Fourier shift theorem off-lattice.
+
+    On the lattice the object may be larger than the probe window, and wraps at its own size.
+    """
     n = CTF_N
     if np.allclose(positions_px, np.round(positions_px)):
         x0 = np.round(positions_px[:, 0]).astype(int)
         y0 = np.round(positions_px[:, 1]).astype(int)
         idx = np.fft.fftfreq(n, d=1 / n).astype(int)
         patches = complex_obj[
-            (x0[:, None, None] + idx[None, :, None]) % n,
-            (y0[:, None, None] + idx[None, None, :]) % n,
+            (x0[:, None, None] + idx[None, :, None]) % complex_obj.shape[0],
+            (y0[:, None, None] + idx[None, None, :]) % complex_obj.shape[1],
         ]
     else:
         fx = fy = np.fft.fftfreq(n)
