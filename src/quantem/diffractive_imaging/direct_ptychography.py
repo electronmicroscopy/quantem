@@ -1409,7 +1409,12 @@ class DirectPtychography(DirectPtychographyBase):
             weakly determined fit there, and fit ``C10`` with one slice first.
         loss : {"residual", "rms_gradient"} or callable
             Objective to minimize. A callable is passed the reconstruction after a
-            differentiable :meth:`reconstruct` and must return a scalar tensor.
+            differentiable :meth:`reconstruct` and must return a scalar tensor. The optimizer
+            sees the residual divided by the fraction of the data it explains at the start,
+            ``1 - residual``. A weakly scattering sample at low dose leaves a residual near
+            one that changes by parts in ten thousand, which L-BFGS took for convergence
+            before its first step. Scaled this way, the changes are of order one whatever the
+            sample. ``_gradient_fit_history`` keeps the unscaled values.
         optimizer : {"lbfgs", "adam"}
             L-BFGS with a strong-Wolfe line search, or Adam.
         num_iterations : int, optional
@@ -1523,6 +1528,7 @@ class DirectPtychography(DirectPtychographyBase):
             return values
 
         history = []
+        loss_scale = []
 
         def evaluate():
             coefs, rotation, thicknesses = current()
@@ -1550,6 +1556,10 @@ class DirectPtychography(DirectPtychographyBase):
                     "return a tensor computed from the reconstruction."
                 )
             history.append({"loss": scalar(value), **snapshot(coefs, rotation, thicknesses)})
+            if loss == "residual":
+                if not loss_scale:
+                    loss_scale.append(1 / max(1 - scalar(value), 1e-12))
+                value = value * loss_scale[0]
             return value
 
         if optimizer == "lbfgs":
