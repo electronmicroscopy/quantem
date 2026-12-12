@@ -9,10 +9,10 @@ import numpy as np
 from numpy.typing import NDArray
 
 from quantem.core.io.serialize import AutoSerialize
-from quantem.core.visualization.visualization_utils import add_scalebar_to_ax, array_to_rgba
+from quantem.core.visualization.visualization_utils import array_to_rgba
 from quantem.diffraction.crystal import Crystal
-from quantem.diffraction.orientation import scan_scalebar
-from quantem.diffraction.orientation_visualization import phase_color_cycle
+from quantem.diffraction.orientation import scan_scalebar, with_scan_calibration
+from quantem.diffraction.orientation_visualization import _draw_map_scalebar, phase_color_cycle
 
 
 class SystematicRowMap(AutoSerialize):
@@ -420,19 +420,7 @@ class SystematicRowMap(AutoSerialize):
         ax.imshow(rgb, interpolation="nearest")
         ax.set_title(title)
         ax.set_axis_off()
-        scalebar = self.scan_scalebar if scalebar == "auto" else scalebar
-        if scalebar:
-            add_scalebar_to_ax(
-                ax,
-                array_size=rgb.shape[1],
-                sampling=scalebar.get("sampling", 1.0),
-                length_units=scalebar.get("length", None),
-                units=scalebar.get("units", "pixels"),
-                width_px=rgb.shape[0] / 40,
-                pad_px=rgb.shape[0] / 80,
-                color=scalebar.get("color", "white"),
-                loc="lower right",
-            )
+        _draw_map_scalebar(ax, with_scan_calibration(scalebar, self.scan_scalebar), rgb.shape)
 
     def plot_phase(
         self,
@@ -457,9 +445,8 @@ class SystematicRowMap(AutoSerialize):
             Exponent applied to the brightness.
         phase_colors : sequence, optional
             One color per crystal; defaults to the quantEM phase palette.
-        scalebar : dict, "auto" or None, default="auto"
-            Real-space scale bar; "auto" takes the scan step carried by the
-            peaks.
+        scalebar : "auto", bool, dict, ScalebarConfig or None, default="auto"
+            Real-space scale bar; see :meth:`PhaseMap.plot_phase`.
         figax : tuple, optional
             Existing (fig, ax).
         figsize : tuple, default=(7, 6)
@@ -530,8 +517,8 @@ class SystematicRowMap(AutoSerialize):
             to the median over the positions with indexed fringes.
         shade_gamma : float, default=1.0
             Exponent applied to the brightness.
-        scalebar : dict, "auto" or None, default="auto"
-            Real-space scale bar.
+        scalebar : "auto", bool, dict, ScalebarConfig or None, default="auto"
+            Real-space scale bar; see :meth:`PhaseMap.plot_phase`.
         legend : bool, default=True
             Draw the color wheel of the angle.
         axsize : tuple, default=(6, 6)
