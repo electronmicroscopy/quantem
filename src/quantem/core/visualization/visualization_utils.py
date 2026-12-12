@@ -709,6 +709,9 @@ def color_wheel(
     one lightness all the way round. The HSV wheel (mode="hsv") is the
     alternative; its rim runs from dark blue to bright yellow.
 
+    Angles are measured anticlockwise from the +x (right) direction, as the
+    wheel is displayed with imshow (rows increasing downward).
+
     Parameters
     ----------
     n : int, default=256
@@ -752,7 +755,9 @@ def color_wheel(
 
     y, x = np.mgrid[-1 : 1 : n * 1j, -1 : 1 : n * 1j]
     r = np.hypot(x, y)
-    angle = np.arctan2(y, x)
+    # anticlockwise from +x as displayed (rows downward), like qphi of the
+    # digital dark field polar functions and the ACOM angle legend
+    angle = np.arctan2(-y, x)
     hue = (angle * repeat / (2 * np.pi)) % 1.0
     value = np.clip(r, 0, 1) ** gamma
     alpha = (r <= 1.0).astype(float)[..., None]
