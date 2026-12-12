@@ -533,7 +533,8 @@ class TestHyperparameterFitting:
         image moves about six detector pixels a step, which gives the alignment, and its
         rings give the true steps. The detector is 60 pixels across, enough to resolve the
         rings across a bright-field disk 48 pixels across. Without the step fit, C10 comes
-        out 3% high and C12 a third high."""
+        out 3% high and C12 a third high. The shadow-image options are refused for the
+        parallax image."""
         aberrations = {"C10": 300.0, "C12": 22.5, "phi12": np.deg2rad(11)}
         n, crop = 96, 30
         _, probe = ctf_probe(aberrations, n=n)
@@ -554,7 +555,11 @@ class TestHyperparameterFitting:
         recon = DirectPtychography.from_dataset4d(
             dataset, edge_blend_pixels=0, **dict(ctf_kwargs(), aberration_coefs={"C10": 240.0})
         )
-        recon.fit_hyperparameters_ronchigram(fit_scan_steps=True, verbose=False)
+        with pytest.raises(ValueError, match="shadow image"):
+            recon.fit_scan_sampling(window_sigma=0.5)
+        recon.fit_hyperparameters_ronchigram(verbose=False).fit_scan_sampling(
+            method="shadow_image", anisotropic=True, verbose=False
+        )
 
         assert recon.scan_sampling == pytest.approx((step, step), rel=0.005)
         state = recon.hyperparameter_state
