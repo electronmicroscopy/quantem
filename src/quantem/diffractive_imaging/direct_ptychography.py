@@ -1881,7 +1881,7 @@ class DirectPtychography(DirectPtychographyBase):
             view. On simulated cryo data (20 A step, 2 um defocus) with equal steps, each step
             from the parallax image came within 0.5% at 25 e/A^2 and 1.9% at 10 e/A^2 on a
             64 x 64 scan, and within 0.4% and 0.6% on a 128 x 128 scan, while ``m`` alone was
-            within 0.3%. From the shadow image they came within 0.9% and 2.6% on the smaller
+            within 0.4%. From the shadow image they came within 0.9% and 2.6% on the smaller
             scan, and within 0.3% and 0.6% on the larger. Steps 3% apart came out within 0.9%
             on each axis with either method on the smaller scan.
         frequency_band : tuple of float, optional
