@@ -1816,7 +1816,7 @@ class DirectPtychography(DirectPtychographyBase):
 
     def fit_scan_sampling(
         self,
-        method: Literal["parallax_image", "shadow_image"] = "parallax_image",
+        method: Literal["shadow_image", "parallax_image"] = "shadow_image",
         anisotropic: bool = False,
         frequency_band: tuple[float, float] | None = None,
         scale_range: tuple[float, float] = (0.8, 1.25),
@@ -1831,8 +1831,8 @@ class DirectPtychography(DirectPtychographyBase):
         **reconstruct_kwargs,
     ):
         """
-        Fit the scan steps against the detector sampling, from the Thon rings of the parallax
-        image or of the shadow image in the bright-field disk.
+        Fit the scan steps against the detector sampling, from the Thon rings of the shadow
+        image in the bright-field disk or of the parallax image.
 
         A scan step off by ``a_s`` and a detector sampling off by ``a_f`` scale the defocus
         that a shift fit returns by ``a_s / a_f``. A reconstruction made with it carries a
@@ -1845,34 +1845,38 @@ class DirectPtychography(DirectPtychographyBase):
         product is measurable. The pixel size left after the fit is set by the detector
         calibration, which a known lattice or a fit of a map to an atomic model corrects.
 
-        ``"parallax_image"`` fits the rings of the parallax image. The image at frequency ``q``
-        comes from the two double overlaps of the aperture, centred at ``+-q/2`` on the
-        detector. Its rings are drawn by the shifts the alignment applies there, so they follow
+        ``"shadow_image"``, the default, fits the rings of the shadow image that a defocused
+        probe casts in the bright-field disk, and needs no alignment. The cross-spectra of
+        neighbouring patterns, with their peaks moved to the origin, give the shadow image's
+        power spectrum without the shot-noise floor of a single pattern's spectrum (Lorenzen et
+        al., bioRxiv 2026, doi:10.64898/2026.11.20.768111). Its rings give the defocus in the
+        detector's own calibration, and with ``G``, the shift of the shadow per scan step, the
+        step vectors of the scan axes. It reuses ``G`` and the spectrum from
+        :meth:`fit_hyperparameters_ronchigram`. The rings have to be resolved across the
+        bright-field disk: on simulated cryo data a disk 65 pixels across worked, and one 33
+        pixels across did not. On EMPIAR-12236 (apoferritin, a 128 x 128 scan at 20 A and a
+        disk 78 pixels across) it agreed with the parallax image on ``m`` within 0.7% and took
+        seconds, where the parallax image took 90 s at the upsampling its rings need.
+
+        ``"parallax_image"`` fits the rings of the parallax image, which suits a bright-field
+        disk too small to resolve the shadow's rings. The image at frequency ``q`` comes from
+        the two double overlaps of the aperture, centred at ``+-q/2`` on the detector. Its
+        rings are drawn by the shifts the alignment applies there, so they follow
         ``sin(m chi(q))`` of the aberrations used to align, whatever the true ones. The
         alignment has to be close enough that the rings survive: ``C10`` and ``C12`` within
         about 5% and the rotation within a few degrees. On simulated cryo data a seed 10% below
-        the true defocus moved ``m`` by 0.5%, and one 10% above failed. Fit them first with
-        :meth:`fit_hyperparameters_ronchigram` or :meth:`fit_hyperparameters_gradient`, since
-        at cryo doses the per-image shift fit of :meth:`fit_hyperparameters_cross_correlation`
-        often landed outside that range. The image is aligned with ``C10``, ``C12`` and
-        ``phi12`` only. Higher-order shifts vary across the double overlaps, so their rings do
-        not follow ``chi``, and aligning a simulation with its spherical aberration biased
-        ``m`` by 1 to 2%.
-
-        ``"shadow_image"`` fits the rings of the shadow image that a defocused probe casts in
-        the bright-field disk, and needs no alignment. The cross-spectra of neighbouring
-        patterns, with their peaks moved to the origin, give the shadow image's power spectrum
-        without the shot-noise floor of a single pattern's spectrum (Lorenzen et al., bioRxiv
-        2026, doi:10.64898/2026.11.20.768111). Its rings give the defocus in the detector's own
-        calibration, and with ``G``, the shift of the shadow per scan step, the step vectors of
-        the scan axes. It reuses ``G`` and the spectrum from
-        :meth:`fit_hyperparameters_ronchigram`. The rings have to be resolved across the
-        bright-field disk: on simulated cryo data a disk 65 pixels across worked, and one 33
-        pixels across did not.
+        the true defocus moved ``m`` by 0.5%, and one 10% above failed. On EMPIAR-12236 an
+        alignment with ``C10`` 4% above that of :meth:`fit_hyperparameters_ronchigram` moved
+        ``m`` by 1.4%. Fit them first with :meth:`fit_hyperparameters_ronchigram` or
+        :meth:`fit_hyperparameters_gradient`, since at cryo doses the per-image shift fit of
+        :meth:`fit_hyperparameters_cross_correlation` often landed outside that range. The
+        image is aligned with ``C10``, ``C12`` and ``phi12`` only. Higher-order shifts vary
+        across the double overlaps, so their rings do not follow ``chi``, and aligning a
+        simulation with its spherical aberration biased ``m`` by 1 to 2%.
 
         Parameters
         ----------
-        method : {"parallax_image", "shadow_image"}
+        method : {"shadow_image", "parallax_image"}
             Which image's Thon rings to fit.
         anisotropic : bool
             After the search for ``m``, fit the rings with a general quadratic phase, which
@@ -1883,7 +1887,12 @@ class DirectPtychography(DirectPtychographyBase):
             64 x 64 scan, and within 0.4% and 0.6% on a 128 x 128 scan, while ``m`` alone was
             within 0.4%. From the shadow image they came within 0.9% and 2.6% on the smaller
             scan, and within 0.3% and 0.6% on the larger. Steps 3% apart came out within 0.9%
-            on each axis with either method on the smaller scan.
+            on each axis with either method on the smaller scan. Both methods take the detector
+            pixels as square and the patterns as undistorted, so an elliptical distortion of
+            the patterns passes into the anisotropic fit, though hardly into ``m``. On
+            EMPIAR-12236 the bright-field disk was 0.7% elliptical, and making it round changed
+            the step along each axis by up to 0.9% and the shear by 0.5 degrees, while ``m``
+            moved by 0.05%.
         frequency_band : tuple of float, optional
             The band of the spectrum to fit. For the parallax image, ``(q_min, q_max)`` in
             inverse Angstrom, by default from the first ring's maximum for the fitted ``C10``

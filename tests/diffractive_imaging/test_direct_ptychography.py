@@ -518,7 +518,9 @@ class TestHyperparameterFitting:
                 rotation_angle=rotation_angle,
             ),
         )
-        recon.fit_scan_sampling(upsampling_factor=4, anisotropic=True, verbose=False)
+        recon.fit_scan_sampling(
+            method="parallax_image", upsampling_factor=4, anisotropic=True, verbose=False
+        )
 
         assert recon.scan_sampling == pytest.approx((step, step), rel=0.005)
         state = recon.hyperparameter_state
@@ -556,9 +558,9 @@ class TestHyperparameterFitting:
             dataset, edge_blend_pixels=0, **dict(ctf_kwargs(), aberration_coefs={"C10": 240.0})
         )
         with pytest.raises(ValueError, match="shadow image"):
-            recon.fit_scan_sampling(window_sigma=0.5)
+            recon.fit_scan_sampling(method="parallax_image", window_sigma=0.5)
         recon.fit_hyperparameters_ronchigram(verbose=False).fit_scan_sampling(
-            method="shadow_image", anisotropic=True, verbose=False
+            anisotropic=True, verbose=False
         )
 
         assert recon.scan_sampling == pytest.approx((step, step), rel=0.005)
