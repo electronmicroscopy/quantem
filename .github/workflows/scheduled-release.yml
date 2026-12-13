@@ -1,0 +1,92 @@
+name: Scheduled release
+
+on:
+  schedule:
+    # Every Monday at 15:00 UTC; the job releases on alternate weeks
+    - cron: '0 15 * * 1'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Open a release PR even in an off week
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  open-release-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: dev
+          fetch-depth: 0
+          token: ${{ secrets.QUANTEM_BOT_PAT }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Open release PR
+        env:
+          GH_TOKEN: ${{ secrets.QUANTEM_BOT_PAT }}
+          REPO: ${{ github.repository }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$(git rev-list --count origin/main..origin/dev)" -eq 0 ]]; then
+            echo "dev has no commits beyond main; nothing to release."
+            exit 0
+          fi
+
+          OPEN=$(gh pr list --repo "$REPO" --base main --state open --json headRefName \
+            --jq '[.[] | select(.headRefName | startswith("release/"))] | length')
+          if [[ "$OPEN" -gt 0 ]]; then
+            echo "A release PR into main is already open; skipping."
+            exit 0
+          fi
+
+          # Weeks counted from the Unix epoch (Monday-aligned), not ISO weeks, which
+          # break the alternation in years with 53 weeks. Even weeks include 2026-12-14.
+          WEEK=$(( ($(date -u +%s) / 86400 + 3) / 7 ))
+          if [[ "$FORCE" != "true" && $(( WEEK % 2 )) -ne 0 ]]; then
+            echo "Off week for the biweekly schedule; skipping."
+            exit 0
+          fi
+
+          git config user.name "quantem-bot"
+          git config user.email "quantembot@gmail.com"
+
+          # Bump the patch version unless dev already carries a version above main's
+          git show origin/main:pyproject.toml > /tmp/pyproject-main.toml
+          CMP=$(uv run --no-project --with tomli --with packaging \
+            python scripts/compare-python-versions.py /tmp/pyproject-main.toml pyproject.toml)
+          if [[ "$CMP" -eq 0 ]]; then
+            uv version --bump patch --no-sync
+          elif [[ "$CMP" -lt 0 ]]; then
+            echo "Version on dev is below main; fix it before releasing."
+            exit 1
+          fi
+          uv lock --check
+          VERSION=$(uv version --short)
+
+          if git ls-remote --exit-code --heads origin "release/$VERSION" > /dev/null; then
+            echo "Branch release/$VERSION already exists; delete it or open its PR by hand."
+            exit 1
+          fi
+
+          git checkout -b "release/$VERSION"
+          if ! git diff --quiet; then
+            git commit -am "Bump version to $VERSION"
+          fi
+          git push origin "release/$VERSION"
+
+          PR_BODY=$(printf "Scheduled release of \`dev\` as \`%s\`.\n\nMerging this PR tags \`v%s\`, creates the GitHub release and publishes to PyPI.\n\nChanges since the last release: https://github.com/%s/compare/main...release/%s" \
+            "$VERSION" "$VERSION" "$REPO" "$VERSION")
+          gh pr create \
+            --repo "$REPO" \
+            --head "release/$VERSION" \
+            --base main \
+            --title "Release $VERSION" \
+            --body "$PR_BODY"
