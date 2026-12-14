@@ -43,6 +43,24 @@ from quantem.ptycho_tomography.geometry import (
 )
 
 
+def _normalize_pattern_totals(ds: PtychographyDatasetRaster, target: float | None) -> None:
+    """Scale every centred pattern of one preprocessed tilt to the same total intensity
+    (``target``, or the tilt's mean total when None), in place."""
+    amps = ds.centered_amplitudes
+    totals = amps.square().sum(dim=(-2, -1)).double()
+    goal = float(totals.mean()) if target is None else float(target)
+    factor = goal / torch.clamp(totals, min=1e-3 * goal)
+    amps.mul_(factor.sqrt().to(amps.dtype).view(-1, 1, 1))
+    ratio = float((factor * totals).mean() / totals.mean())
+    ds.mean_diffraction_intensity = ds.mean_diffraction_intensity * ratio
+    amp_sums = amps.sum(dim=(-2, -1)).double()
+    amp_ratio = float(amp_sums.mean() / (amp_sums / factor.sqrt()).mean())
+    ds.mean_diffraction_amplitude = ds.mean_diffraction_amplitude * amp_ratio
+    ds._amplitudes = None
+    ds._intensities = None
+    ds._centered_intensities = None
+
+
 class PtychoTomoDatasetRaster(DatasetConstraints):
     """Tilt series of raster 4D-STEM scans presented as one flat ptychography dataset.
 
@@ -1163,6 +1181,8 @@ class PtychoTomoDatasetRaster(DatasetConstraints):
         probe_energy: float | None = None,
         free_per_tilt_arrays: bool = True,
         vectorized: bool = True,
+        low_memory: bool = False,
+        normalize_pattern_totals: bool | Sequence[float] = False,
     ) -> None:
         """Preprocess every tilt and aggregate into the flat inherited storage.
 
@@ -1175,7 +1195,34 @@ class PtychoTomoDatasetRaster(DatasetConstraints):
         ``free_per_tilt_arrays`` drops each tilt's large arrays (raw 4D copy, amplitudes,
         targets, patch indices) after aggregation, keeping only geometry/CoM metadata; rebuilding
         requires re-wrapping the original ``Dataset4dstem`` objects.
+
+        ``low_memory`` keeps only the centred amplitudes (the reconstruction targets) and does
+        not build the concatenated uncentred amplitudes / intensities or the centred intensities
+        (the intensity properties are then computed on demand). Each tilt's arrays are freed as
+        soon as they are concatenated. Use it for large series, where the default holds four
+        copies of the whole stack at once.
+
+        ``normalize_pattern_totals`` scales every pattern so that its total intensity is the
+        same within a tilt: ``True`` uses the tilt's mean total as the target, a sequence gives
+        one target total per tilt (in the order of ``tilt_datasets``). Totals are measured on
+        the centred patterns the loss sees. This takes out intensity that a pure-phase object
+        cannot remove (e.g. electrons lost to high angles or inelastic scattering), which acts
+        like an absorption that is constant across the probe. The mean diffraction intensity is
+        rescaled to match.
         """
+        num_tilts = len(self.tilt_datasets)
+        pattern_targets: list[float | None] | None = None
+        if normalize_pattern_totals is True:
+            pattern_targets = [None for _ in range(num_tilts)]
+        elif normalize_pattern_totals is not False:
+            given = [float(t) for t in normalize_pattern_totals]
+            if len(given) != num_tilts:
+                raise ValueError(
+                    f"normalize_pattern_totals has {len(given)} entries for {num_tilts} tilts"
+                )
+            if not all(np.isfinite(t) and t > 0 for t in given):
+                raise ValueError("normalize_pattern_totals targets must be finite and > 0")
+            pattern_targets = list[float | None](given)
         self._preprocessing_params = {
             "com_fit_function": com_fit_function,
             "force_com_rotation": force_com_rotation,
@@ -1185,6 +1232,12 @@ class PtychoTomoDatasetRaster(DatasetConstraints):
             "probe_energy": probe_energy,
             "free_per_tilt_arrays": free_per_tilt_arrays,
             "vectorized": vectorized,
+            "low_memory": low_memory,
+            "normalize_pattern_totals": (
+                normalize_pattern_totals
+                if isinstance(normalize_pattern_totals, bool)
+                else [float(t) for t in normalize_pattern_totals]
+            ),
         }
         if force_com_rotation is None or force_com_transpose is None:
             raise ValueError(
@@ -1192,7 +1245,7 @@ class PtychoTomoDatasetRaster(DatasetConstraints):
                 "(per-tilt solved rotations would break the shared geometry); use 0.0 / False "
                 "for simulated data."
             )
-        for ds in self.tilt_datasets:
+        for i, ds in enumerate(self.tilt_datasets):
             ds.preprocess(
                 com_fit_function=com_fit_function,
                 force_com_rotation=force_com_rotation,
@@ -1204,15 +1257,30 @@ class PtychoTomoDatasetRaster(DatasetConstraints):
                 vectorized=vectorized,
                 probe_energy=probe_energy,
             )
+            if pattern_targets is not None:
+                _normalize_pattern_totals(ds, pattern_targets[i])
+            if low_memory:
+                # the per-tilt datasets compute these lazily; drop any cached copy now
+                ds._amplitudes = None
+                ds._intensities = None
+                ds._centered_intensities = None
 
         if probe_energy is not None:
             self.probe_energy = probe_energy
-        self.amplitudes = torch.cat([ds.amplitudes for ds in self.tilt_datasets])
         self.centered_amplitudes = torch.cat([ds.centered_amplitudes for ds in self.tilt_datasets])
-        self.intensities = torch.cat([ds.intensities for ds in self.tilt_datasets])
-        self.centered_intensities = torch.cat(
-            [ds.centered_intensities for ds in self.tilt_datasets]
-        )
+        if low_memory:
+            for ds in self.tilt_datasets:
+                ds._centered_amplitudes = torch.empty(0)
+                ds._targets = torch.empty(0)
+            self._amplitudes = None
+            self._intensities = None
+            self._centered_intensities = None
+        else:
+            self.amplitudes = torch.cat([ds.amplitudes for ds in self.tilt_datasets])
+            self.intensities = torch.cat([ds.intensities for ds in self.tilt_datasets])
+            self.centered_intensities = torch.cat(
+                [ds.centered_intensities for ds in self.tilt_datasets]
+            )
         descan = torch.cat([ds.descan_shifts.data for ds in self.tilt_datasets])
         self.descan_shifts = descan
         self.initial_descan_shifts = descan.clone()

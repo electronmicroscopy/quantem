@@ -146,6 +146,44 @@ class TestPreprocess:
         # geometry metadata retained
         assert np.array_equal(w.gpts, GPTS)
 
+    def test_low_memory_keeps_only_the_targets(self):
+        ref = _build_wrapper()
+        dsets = [_make_dset4d(seed=i, scale=1.0 + 0.5 * i) for i in range(len(TILTS))]
+        w = PtychoTomoDatasetRaster.from_dataset4dstem_list(dsets, TILTS, verbose=0)
+        w.preprocess(obj_padding_px=(8, 8), low_memory=True)
+        assert torch.equal(w.targets, ref.targets)
+        assert w.mean_diffraction_intensity == ref.mean_diffraction_intensity
+        assert w._amplitudes is None and w._intensities is None
+        assert w._centered_intensities is None
+        for ds in w.tilt_datasets:
+            assert ds._centered_amplitudes is not None
+            assert ds._centered_amplitudes.numel() == 0
+
+    def test_normalize_pattern_totals(self):
+        dsets = [_make_dset4d(seed=i, scale=1.0 + 0.5 * i) for i in range(len(TILTS))]
+        w = PtychoTomoDatasetRaster.from_dataset4dstem_list(dsets, TILTS, verbose=0)
+        w.preprocess(
+            obj_padding_px=(8, 8), normalize_pattern_totals=True, free_per_tilt_arrays=False
+        )
+        raw = _build_wrapper(free=False)
+        for i, (ds, ds_raw) in enumerate(zip(w.tilt_datasets, raw.tilt_datasets)):
+            totals = ds.centered_amplitudes.square().sum((-2, -1))
+            raw_totals = ds_raw.centered_amplitudes.square().sum((-2, -1))
+            assert raw_totals.std() / raw_totals.mean() > 1e-3, f"tilt {i}: test data too flat"
+            assert torch.allclose(totals, raw_totals.mean().expand_as(totals), rtol=1e-4), i
+            assert ds.mean_diffraction_intensity == pytest.approx(
+                ds_raw.mean_diffraction_intensity, rel=1e-4
+            ), f"tilt {i}: the mean total is the target, so the mean intensity stays"
+        targets = [10.0, 20.0, 30.0]
+        dsets = [_make_dset4d(seed=i) for i in range(len(TILTS))]
+        w = PtychoTomoDatasetRaster.from_dataset4dstem_list(dsets, TILTS, verbose=0)
+        w.preprocess(obj_padding_px=(8, 8), normalize_pattern_totals=targets)
+        totals = w.centered_amplitudes.square().sum((-2, -1))
+        expected = torch.repeat_interleave(torch.tensor(targets), int(np.prod(GPTS)))
+        assert torch.allclose(totals, expected.to(totals.dtype), rtol=1e-4)
+        with pytest.raises(ValueError, match="entries for 3 tilts"):
+            w.preprocess(obj_padding_px=(8, 8), normalize_pattern_totals=[1.0])
+
     def test_keep_per_tilt_arrays(self):
         w = _build_wrapper(free=False)
         for ds in w.tilt_datasets:
