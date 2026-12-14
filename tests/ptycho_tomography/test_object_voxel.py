@@ -7,6 +7,7 @@ references, independent of any data files.
 
 from typing import cast
 
+import numpy as np
 import pytest
 import torch
 
@@ -128,6 +129,17 @@ class TestObjectVoxelTomoForward:
             assert torch.allclose(center, torch.full_like(center, expected), atol=1e-6), (
                 f"samples_per_slab={spp}"
             )
+
+    def test_absorption_kappa_scales_amplitude_with_phase(self):
+        density, kappa = 0.25, 0.1
+        obj = make_initialized_voxel_obj(volume=torch.full((8, 17, 17), density))
+        obj.absorption_kappa = kappa
+        out = obj.forward(full_fov_payload(17, tilt_deg=0.0))[:, 0, 8, 8]
+        phase = density * obj.slab_thickness_A
+        torch.testing.assert_close(torch.angle(out), torch.full((4,), phase))
+        torch.testing.assert_close(out.abs(), torch.full((4,), float(np.exp(-kappa * phase))))
+        with pytest.raises(ValueError, match="absorption_kappa"):
+            obj.absorption_kappa = -0.1
 
     def test_slab_binning_integrates_subslab_structure(self):
         """Rotate-then-bin: with quadrature points at z-voxel spacing (trilinear partition of

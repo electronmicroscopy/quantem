@@ -297,6 +297,12 @@ class ObjectPtychoTomoBase(  # pyright: ignore[reportUnsafeMultipleInheritance] 
     # production sampling on 40 GB GPUs; unnecessary for configs that already fit.
     forward_checkpoint: bool = False
 
+    # Absorption proportional to the phase: the transmission is ``exp((i - kappa) * phase)``
+    # instead of ``exp(i * phase)``, so a slab that shifts the phase by ``phase`` also keeps
+    # ``exp(-kappa * phase)`` of the amplitude (electrons scattered outside the detector, roughly
+    # in proportion to the mass thickness). 0 = pure phase object. Set with ``absorption_kappa``.
+    _absorption_kappa: float = 0.0
+
     def __init__(
         self,
         model: nn.Module,
@@ -385,6 +391,18 @@ class ObjectPtychoTomoBase(  # pyright: ignore[reportUnsafeMultipleInheritance] 
     @property
     def num_slices(self) -> int:
         return self._num_slices
+
+    @property
+    def absorption_kappa(self) -> float:
+        """Absorption per radian of phase: transmission ``exp((i - kappa) * phase)``; 0 = off."""
+        return float(self._absorption_kappa)
+
+    @absorption_kappa.setter
+    def absorption_kappa(self, kappa: float) -> None:
+        kappa = float(kappa)
+        if not np.isfinite(kappa) or kappa < 0:
+            raise ValueError(f"absorption_kappa must be finite and >= 0, got {kappa}")
+        self._absorption_kappa = kappa
 
     @property
     def model(self) -> nn.Module:
@@ -846,7 +864,7 @@ class ObjectPtychoTomoBase(  # pyright: ignore[reportUnsafeMultipleInheritance] 
         quadrature z-points over each patch, rotates them into the specimen frame, queries the
         backend, masks outside the (padded) object box to vacuum, and integrates across the
         slab. Returns complex transmission patches
-        ``exp(1j * slab_mean_density * slab_thickness)`` of shape
+        ``exp((1j - absorption_kappa) * slab_mean_density * slab_thickness)`` of shape
         ``(num_slices, batch, Hroi, Wroi)``.
         """
         self._invalidate_obj_cache()
@@ -958,6 +976,8 @@ class ObjectPtychoTomoBase(  # pyright: ignore[reportUnsafeMultipleInheritance] 
             # reallocate the (num_slices*B*H*W) accumulator every chunk.
             acc.index_add_(0, dest, vals)
         phase = acc.view(self.num_slices, b, h, w) * (t_slab / z_offsets.shape[0])
+        if self._absorption_kappa:
+            return torch.exp(complex(-self._absorption_kappa, 1.0) * phase)
         return torch.exp(1.0j * phase)
 
     # endregion --- forward ---
@@ -1872,6 +1892,18 @@ class ObjectStackTomo(ObjectPtychoTomoBase):
             inner.constraints = constraints  # pyright: ignore[reportAttributeAccessIssue]
         else:  # during construction, before the wrapped model is attached
             BaseConstraints.constraints.fset(self, constraints)  # pyright: ignore[reportOptionalCall, reportAttributeAccessIssue]
+
+    @property
+    def absorption_kappa(self) -> float:  # pyright: ignore[reportIncompatibleVariableOverride]
+        return 0.0
+
+    @absorption_kappa.setter
+    def absorption_kappa(self, kappa: float) -> None:  # pyright: ignore[reportIncompatibleVariableOverride]
+        if float(kappa) != 0.0:
+            raise NotImplementedError(
+                "absorption_kappa applies to the voxel and K-Planes backends; the stack backend "
+                "wraps a 2D object model, use its own object type instead"
+            )
 
     @property
     def name(self) -> str:
