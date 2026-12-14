@@ -627,6 +627,37 @@ class TestPoseShifts:
         assert torch.all(torch.sign(fd) == torch.sign(analytic))
         assert torch.allclose(analytic, fd, rtol=0.1, atol=float(1e-4 * fd.abs().max()))
 
+    def test_checkpoint_resume_matches_an_uninterrupted_run(self, inverse_crime_setup, tmp_path):
+        arrays, _ = inverse_crime_setup
+        opt = {
+            "object": {"name": "adam", "lr": 1e-2},
+            "dataset": {"name": "adam", "lr": 0.05},
+        }
+
+        def build() -> PtychoTomography:
+            pt = _make_ptycho(_make_wrapper(arrays))
+            dset = cast(PtychoTomoDatasetRaster, pt.dset)  # pyright: ignore[reportInvalidCast]
+            dset.set_learn_pose_shifts(True)
+            dset.set_pose_accum(steps_per_iter=1, batches_per_epoch=3)  # 180 positions / 64
+            return pt
+
+        # the uninterrupted run is two reconstruct calls in one process, as a run that saves
+        # every 2 iterations: each call draws its batch order from the recon's random state
+        first = build()
+        first.reconstruct(num_iters=2, optimizer_params=opt, batch_size=64)
+        path = tmp_path / "run.ckpt"
+        first.save_checkpoint(path)
+        first.reconstruct(num_iters=2, batch_size=64)
+        resumed = build()
+        resumed.reconstruct(num_iters=0, reset=True, optimizer_params=opt, batch_size=64)
+        assert resumed.load_checkpoint(path) == 2
+        resumed.reconstruct(num_iters=2, batch_size=64)
+        np.testing.assert_allclose(resumed.iter_losses, first.iter_losses, rtol=1e-5)
+        fdset = cast(PtychoTomoDatasetRaster, first.dset)  # pyright: ignore[reportInvalidCast]
+        rdset = cast(PtychoTomoDatasetRaster, resumed.dset)  # pyright: ignore[reportInvalidCast]
+        torch.testing.assert_close(rdset.pose_shifts_A, fdset.pose_shifts_A)
+        assert [h["iteration"] for h in resumed.pose_history] == [1, 2, 3, 4]
+
     def test_learned_shifts_survive_save_from_file(self, inverse_crime_setup, tmp_path):
         arrays, _ = inverse_crime_setup
         pt = _make_ptycho(_make_wrapper(arrays))

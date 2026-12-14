@@ -1000,3 +1000,129 @@ class PtychoTomography(PtychoTomographyVisualizations, Ptychography):
         finally:
             if not save_raw_data:
                 self._pose_metadata = None
+
+    # region --- checkpoint / resume ---
+    _CHECKPOINT_VERSION = 1
+    # dataset tensors with at least this many elements are data, not state, and are not saved
+    _CHECKPOINT_MAX_DSET_NUMEL = 10_000_000
+
+    def _rng_owners(self) -> "dict[str, Any]":
+        return {
+            "recon": self,
+            "object": self.obj_model,
+            "probe": self.probe_model,
+            "dset": self.dset,
+        }
+
+    def save_checkpoint(self, path: "str | Path") -> None:
+        """Write everything needed to continue this run later as if it had not stopped.
+
+        Stores the object, probe and dataset model states (pose tables, scan positions and their
+        accumulators included; the diffraction data is not stored), every optimizer and
+        scheduler state, the loss / learning-rate / pose histories and the random-number
+        states, in one ``torch.save`` file. Much smaller and faster than :meth:`save`, which
+        stays the format for sharing or inspecting a result. The file is written to a temporary
+        name and then moved into place, so a crash while writing keeps the previous checkpoint.
+        Under DDP call it on rank 0 only (the ranks hold identical states).
+        """
+        path = Path(path)
+        dset_state = {}
+        for k, v in self.dset.state_dict().items():
+            if v.numel() < self._CHECKPOINT_MAX_DSET_NUMEL:
+                dset_state[k] = v.detach().cpu()
+        dset = cast(PtychoTomoDatasetRaster, self.dset)  # pyright: ignore[reportInvalidCast] -- sibling-class payload seam
+        rng: dict[str, Any] = {"torch_cpu": torch.get_rng_state()}
+        if torch.cuda.is_available():
+            rng["torch_cuda"] = torch.cuda.get_rng_state_all()
+        for name, owner in self._rng_owners().items():
+            if getattr(owner, "_rng", None) is not None:
+                rng[f"{name}_np"] = owner._rng.bit_generator.state
+            if getattr(owner, "_rng_torch", None) is not None:
+                rng[f"{name}_torch"] = owner._rng_torch.get_state()
+        ckpt = {
+            "version": self._CHECKPOINT_VERSION,
+            "num_iters": int(self.num_iters),
+            "object": {k: v.detach().cpu() for k, v in self.obj_model.state_dict().items()},
+            "probe": {k: v.detach().cpu() for k, v in self.probe_model.state_dict().items()},
+            "dset": dset_state,
+            "dset_counters": {
+                "pose_accum_count": int(dset._pose_accum_count),
+                "pose_step_count": int(dset._pose_step_count),
+                "pose_lr_base": dset._pose_lr_base,
+            },
+            "optimizers": {k: o.state_dict() for k, o in self.optimizers.items()},
+            "schedulers": {k: sch.state_dict() for k, sch in self.schedulers.items()},
+            "iter_losses": list(self._iter_losses),
+            "iter_val_losses": list(self._iter_val_losses),
+            "iter_lrs": {k: list(v) for k, v in self._iter_lrs.items()},
+            "iter_recon_types": list(self._iter_recon_types),
+            "pose_history": list(self._pose_history or []),
+            "rng": rng,
+        }
+        tmp = path.with_name(path.name + ".tmp")
+        torch.save(ckpt, tmp)
+        tmp.replace(path)
+
+    def load_checkpoint(self, path: "str | Path", optimizer_states: bool = True) -> int:
+        """Continue from a :meth:`save_checkpoint` file. Returns the iteration it was written at.
+
+        Build the reconstruction exactly as for the original run (same models, dataset,
+        preprocessing, learn flags, optimizer and scheduler parameters), create the optimizers
+        with ``reconstruct(num_iters=0, reset=True, ...)`` using the original arguments, then
+        call this, then continue with ``reconstruct(reset=False, ...)``.
+        ``optimizer_states=False`` restores the models but restarts the optimizers and
+        schedulers (a cold restart).
+        """
+        ckpt = torch.load(Path(path), map_location="cpu", weights_only=False)
+        version = ckpt.get("version")
+        if version != self._CHECKPOINT_VERSION:
+            raise ValueError(f"unsupported checkpoint version {version!r}")
+        opts, scheds = self.optimizers, self.schedulers
+        if optimizer_states and (
+            set(opts) != set(ckpt["optimizers"]) or set(scheds) != set(ckpt["schedulers"])
+        ):
+            raise ValueError(
+                f"optimizers {sorted(opts)} / schedulers {sorted(scheds)} differ from the "
+                f"checkpoint's {sorted(ckpt['optimizers'])} / {sorted(ckpt['schedulers'])}; "
+                "build them first with reconstruct(num_iters=0, reset=True, ...) and the "
+                "original settings"
+            )
+        with torch.no_grad():
+            self.obj_model.load_state_dict(ckpt["object"])
+            self.probe_model.load_state_dict(ckpt["probe"])
+            missing, unexpected = self.dset.load_state_dict(ckpt["dset"], strict=False)
+        if unexpected:
+            raise ValueError(f"checkpoint has dataset state this dataset lacks: {unexpected}")
+        current = self.dset.state_dict()
+        too_small = [k for k in missing if current[k].numel() < self._CHECKPOINT_MAX_DSET_NUMEL]
+        if too_small:
+            raise ValueError(f"dataset state missing from the checkpoint: {too_small}")
+        dset = cast(PtychoTomoDatasetRaster, self.dset)  # pyright: ignore[reportInvalidCast] -- sibling-class payload seam
+        counters = ckpt["dset_counters"]
+        dset._pose_accum_count = int(counters["pose_accum_count"])
+        dset._pose_step_count = int(counters["pose_step_count"])
+        dset._pose_lr_base = counters["pose_lr_base"]
+        cast(ObjectPtychoTomoBase, self.obj_model)._invalidate_obj_cache()  # pyright: ignore[reportInvalidCast] -- sibling-class payload seam
+        if optimizer_states:
+            for k, opt in opts.items():
+                opt.load_state_dict(ckpt["optimizers"][k])
+            for k, sch in scheds.items():
+                sch.load_state_dict(ckpt["schedulers"][k])
+        self._iter_losses = list(ckpt["iter_losses"])
+        self._iter_val_losses = list(ckpt["iter_val_losses"])
+        self._iter_lrs = {k: list(v) for k, v in ckpt["iter_lrs"].items()}
+        self._iter_recon_types = list(ckpt["iter_recon_types"])
+        self._pose_history = list(ckpt["pose_history"]) or None
+        rng = ckpt["rng"]
+        torch.set_rng_state(rng["torch_cpu"])
+        if "torch_cuda" in rng and torch.cuda.is_available():
+            states = rng["torch_cuda"][: torch.cuda.device_count()]
+            torch.cuda.set_rng_state_all(states)
+        for name, owner in self._rng_owners().items():
+            if f"{name}_np" in rng and getattr(owner, "_rng", None) is not None:
+                owner._rng.bit_generator.state = rng[f"{name}_np"]
+            if f"{name}_torch" in rng and getattr(owner, "_rng_torch", None) is not None:
+                owner._rng_torch.set_state(rng[f"{name}_torch"])
+        return int(ckpt["num_iters"])
+
+    # endregion --- checkpoint / resume ---
