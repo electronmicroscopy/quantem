@@ -2,8 +2,8 @@ name: Scheduled release
 
 on:
   schedule:
-    # Every Monday at 15:00 UTC; the job releases on alternate weeks
-    - cron: '0 15 * * 1'
+    # Every Monday at 15:17 UTC (off the hour, which GitHub may delay or drop); releases on alternate weeks
+    - cron: '17 15 * * 1'
   workflow_dispatch:
     inputs:
       force:
@@ -12,7 +12,7 @@ on:
         default: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   open-release-pr:
@@ -22,7 +22,6 @@ jobs:
         with:
           ref: dev
           fetch-depth: 0
-          token: ${{ secrets.QUANTEM_BOT_PAT }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
@@ -35,8 +34,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ "$(git rev-list --count origin/main..origin/dev)" -eq 0 ]]; then
-            echo "dev has no commits beyond main; nothing to release."
+          # Compare trees, not commits: the "Sync main to dev" merge leaves dev a commit ahead
+          if git diff --quiet origin/main origin/dev; then
+            echo "dev matches main; nothing to release."
             exit 0
           fi
 
@@ -58,6 +58,8 @@ jobs:
           git config user.name "quantem-bot"
           git config user.email "quantembot@gmail.com"
 
+          uv lock --check
+
           # Bump the patch version unless dev already carries a version above main's
           git show origin/main:pyproject.toml > /tmp/pyproject-main.toml
           CMP=$(uv run --no-project --with tomli --with packaging \
@@ -65,10 +67,9 @@ jobs:
           if [[ "$CMP" -eq 0 ]]; then
             uv version --bump patch --no-sync
           elif [[ "$CMP" -lt 0 ]]; then
-            echo "Version on dev is below main; fix it before releasing."
+            echo "Version on dev is below main; the last release's \"Sync main to dev\" PR is probably unmerged."
             exit 1
           fi
-          uv lock --check
           VERSION=$(uv version --short)
 
           if git ls-remote --exit-code --heads origin "release/$VERSION" > /dev/null; then
