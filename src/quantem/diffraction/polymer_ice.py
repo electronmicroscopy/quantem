@@ -1,7 +1,7 @@
 """Flag crystalline-ice reflections among peaks detected in polymer 4D-STEM diffraction.
 
 Ice contaminating a polymer scan gives six-fold sets of sharp reflections. Its
-strongest ring (d ~ 3.66 A) overlaps the pi-pi stacking peak, so q alone cannot
+strongest ring (d ~ 3.66 A, q ~ 0.273 A^-1) overlaps the pi-pi stacking peak, so q alone cannot
 separate them, and ``detect_ice`` tests each peak against four gates in turn:
 
 1. q window: within ``dq_invA`` of ``q_target_invA``.
