@@ -155,7 +155,36 @@ class PtychoTomography(PtychoTomographyVisualizations, Ptychography):
             pt._sync_whole_pixel_flag()
             if pt._pose_metadata is not None:
                 pt._apply_pose_metadata(pt._pose_metadata)
+            pt._restore_dataset_optimizer()
+        pt._deferred_dset_optimizer = None
         return pt
+
+    # The base ``from_file`` rebuilds the dataset optimizer from the saved specs before the pose
+    # learn flags are re-applied, so the pose groups do not exist yet and the rebuild fails.
+    # ``_post_load`` (run by the loader before ``from_file`` attaches the dataset) moves the
+    # optimizer part of the saved dataset metadata aside; ``from_file`` restores it after the
+    # pose state.
+    _deferred_dset_optimizer: "dict[str, Any] | None" = None
+
+    def _post_load(self) -> None:
+        meta = self._dataset_metadata
+        if meta is None or meta.get("optimizer_state") is None:
+            return
+        keys = ("optimizer_params", "scheduler_params", "optimizer_state", "scheduler_state")
+        self._deferred_dset_optimizer = {k: meta.get(k) for k in keys}
+        self._dataset_metadata = {**meta, "optimizer_state": None}
+
+    def _restore_dataset_optimizer(self) -> None:
+        saved = self._deferred_dset_optimizer
+        if saved is None:
+            return
+        dset = self.dset
+        dset.set_optimizer(saved["optimizer_params"])
+        dset.set_scheduler(saved["scheduler_params"])
+        if dset.optimizer is not None:
+            dset.optimizer.load_state_dict(saved["optimizer_state"])
+        if dset.scheduler is not None and saved["scheduler_state"] is not None:
+            dset.scheduler.load_state_dict(saved["scheduler_state"])
 
     # region --- pose refinement state (save / resume) ---
     def _collect_pose_metadata(self) -> "dict[str, Any]":
