@@ -302,8 +302,8 @@ def make_orientation_histogram(
     size = np.round(np.array(peaks.shape[:2], float) * upsample_factor).astype(int)
     hist = np.zeros((len(ranges), size[0], size[1], num_theta))
     data, rows, cols = _flat(peaks)
-    x = np.clip((rows + 0.5) * upsample_factor - 0.5, 0, size[0] - 2)
-    y = np.clip((cols + 0.5) * upsample_factor - 0.5, 0, size[1] - 2)
+    x = np.clip((rows + 0.5) * upsample_factor - 0.5, 0, size[0] - 1)
+    y = np.clip((cols + 0.5) * upsample_factor - 0.5, 0, size[1] - 1)
     t = np.mod(data[:, 1], np.pi) / dtheta
     for k, (lo, hi) in enumerate(ranges):
         sel = (data[:, 0] ** 2 >= lo**2) & (data[:, 0] ** 2 < hi**2)
