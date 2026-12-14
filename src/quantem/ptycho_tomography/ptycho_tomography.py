@@ -362,6 +362,8 @@ class PtychoTomography(PtychoTomographyVisualizations, Ptychography):
         warp_box_frac: "tuple[float | None, float | None, float | None] | None" = None,
         probe_energy: float | None = None,
         free_per_tilt_arrays: bool = True,
+        low_memory: bool = False,
+        normalize_pattern_totals: bool | Sequence[float] = False,
         obj_padding_px: tuple[int, int] | None = None,  # DEPRECATED
         z_padding_px: int | None = None,  # DEPRECATED
     ) -> Self:
@@ -389,6 +391,9 @@ class PtychoTomography(PtychoTomographyVisualizations, Ptychography):
 
         Tilt-series specifics as before: a common (usually zero) CoM rotation is forced across
         tilts, and the 2D probe-overlap FOV mask is replaced by a trivial mask.
+
+        ``low_memory`` and ``normalize_pattern_totals`` are passed to
+        :meth:`PtychoTomoDatasetRaster.preprocess` when the dataset is not preprocessed yet.
 
         Stack backend (``ObjectStackTomo``): none of the box / margin / warp geometry applies.
         The lateral grid is the single-scan one -- the reference dataset's object grid padded by
@@ -429,6 +434,8 @@ class PtychoTomography(PtychoTomographyVisualizations, Ptychography):
                 force_com_transpose=bool(force_com_transpose),
                 probe_energy=probe_energy,
                 free_per_tilt_arrays=free_per_tilt_arrays,
+                low_memory=low_memory,
+                normalize_pattern_totals=normalize_pattern_totals,
             )
 
         # ---- deprecated pixel-padding arguments (legacy mapping keeps old runs reproducible)
@@ -464,6 +471,8 @@ class PtychoTomography(PtychoTomographyVisualizations, Ptychography):
                 probe_energy=probe_energy,
                 free_per_tilt_arrays=free_per_tilt_arrays,
                 vectorized=vectorized,
+                low_memory=low_memory,
+                normalize_pattern_totals=normalize_pattern_totals,
             )
             self._probe_model.set_initial_probe(
                 self.roi_shape,
@@ -559,6 +568,8 @@ class PtychoTomography(PtychoTomographyVisualizations, Ptychography):
         force_com_transpose: bool,
         probe_energy: float | None,
         free_per_tilt_arrays: bool,
+        low_memory: bool,
+        normalize_pattern_totals: bool | Sequence[float],
     ) -> Self:
         """The single-scan preprocessing path for the stack backend (see ``preprocess``)."""
         dset_t = cast(PtychoTomoDatasetRaster, self.dset)  # pyright: ignore[reportInvalidCast] -- sibling-class payload seam
@@ -574,6 +585,8 @@ class PtychoTomography(PtychoTomographyVisualizations, Ptychography):
                 probe_energy=probe_energy,
                 free_per_tilt_arrays=free_per_tilt_arrays,
                 vectorized=vectorized,
+                low_memory=low_memory,
+                normalize_pattern_totals=normalize_pattern_totals,
             )
             self._probe_model.set_initial_probe(
                 self.roi_shape,
