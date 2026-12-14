@@ -6,10 +6,8 @@ import pytest
 
 from quantem.core.datastructures import Vector
 from quantem.diffraction.calibration import _ellipse_matrix, ellipse_from_axes
-from quantem.diffraction.polymer_ice import (
-    IceFlaggerParams,
-    detect_ice,
-    measure_peak_widths,
+from quantem.diffraction.polymer_ice import IceFlaggerParams, detect_ice, measure_peak_widths
+from quantem.diffraction.polymer_visualization import (
     orientation_histograms,
     plot_q_intensity_density,
     selection_box,
