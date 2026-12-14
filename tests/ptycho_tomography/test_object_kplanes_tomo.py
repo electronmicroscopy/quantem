@@ -18,6 +18,10 @@ from quantem.core.utils.utils import electron_wavelength_angstrom
 from quantem.diffractive_imaging.detector_models import DetectorPixelated
 from quantem.diffractive_imaging.probe_models import ProbePixelated
 from quantem.ptycho_tomography.dataset_models import PtychoTomoDatasetRaster
+from quantem.ptycho_tomography.fused_kplanes import (
+    fused_kernel_available,
+    fused_kernel_has_per_axis,
+)
 from quantem.ptycho_tomography.geometry import PtychoTomoPatchData, rot_beam_to_spec
 from quantem.ptycho_tomography.object_models import ObjectKPlanesTomo, ObjectVoxelTomo
 from quantem.ptycho_tomography.ptycho_tomography import PtychoTomography
@@ -94,6 +98,34 @@ class TestConstructionAndForward:
         assert "so3" in obj.model.param_keys
         groups = obj.get_optimization_parameters()
         assert set(groups) == set(obj.model.param_keys)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and fused_kernel_available()),
+    reason="needs a GPU and quantem-cuda",
+)
+def test_fused_kernel_matches_torch():
+    for per_axis in (False, True):
+        if per_axis and not fused_kernel_has_per_axis():
+            continue
+        obj = make_kplanes_obj(
+            tilted=True, T=2, per_axis_planes=per_axis, resolution=(12, 16, 20), device="cuda"
+        )
+        with torch.no_grad():
+            for p in obj.model.parameters():
+                p.normal_(0, 0.3)
+        assert obj.fused_kernel_active, per_axis
+        pts = (torch.rand(5000, 3, device="cuda") * 2 - 1).requires_grad_(True)
+        fused = obj._query_backend(pts)
+        (g_fused,) = torch.autograd.grad(fused.square().sum(), pts)
+        reference = obj._model(pts)
+        (g_ref,) = torch.autograd.grad(reference.square().sum(), pts)
+        torch.testing.assert_close(
+            fused, reference, rtol=1e-4, atol=1e-5, msg=f"per_axis={per_axis}"
+        )
+        torch.testing.assert_close(
+            g_fused, g_ref, rtol=1e-3, atol=1e-4, msg=f"per_axis={per_axis}"
+        )
 
 
 class TestPPLRWiring:

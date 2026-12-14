@@ -68,6 +68,10 @@ from quantem.diffractive_imaging.object_models import (
     PtychoObjConstraintParams,
     object_type,
 )
+from quantem.ptycho_tomography.fused_kplanes import (
+    fused_kernel_available,
+    interpolate_ms_features_tilted_fused,
+)
 from quantem.ptycho_tomography.geometry import (
     PtychoTomoPatchData,
     PtychoTomoStackPatchData,
@@ -944,7 +948,9 @@ class ObjectPtychoTomoBase(  # pyright: ignore[reportUnsafeMultipleInheritance] 
                 return pts.new_zeros((0,)), dest
             # warp last, on the kept points only: the in-box mask above is defined on the
             # plain (unwarped) coordinates, so the point count is the same either way
-            return self._model(self._to_backend_coords(pts)).reshape(-1), dest  # (n_inside,)
+            return self._query_backend(self._to_backend_coords(pts)).reshape(
+                -1
+            ), dest  # (n_inside,)
 
         for start in range(0, n_samples, group):
             # tensor slicing self-clamps at the end of the range, so no explicit ``g`` needed
@@ -983,6 +989,11 @@ class ObjectPtychoTomoBase(  # pyright: ignore[reportUnsafeMultipleInheritance] 
     # endregion --- forward ---
 
     # region --- materialization ---
+    def _query_backend(self, pts: torch.Tensor) -> torch.Tensor:
+        """Backend density at ``(N, 3)`` backend coordinates. Subclasses may route this through a
+        faster implementation that gives the same values."""
+        return self._model(pts)
+
     def _query_volume_grid(self, max_chunk_points: int = 4_000_000) -> torch.Tensor:
         """Query the model on the full ``volume_shape`` grid (differentiable), ``(D, H, W)``."""
         d, hh, ww = self.volume_shape
@@ -995,7 +1006,7 @@ class ObjectPtychoTomoBase(  # pyright: ignore[reportUnsafeMultipleInheritance] 
         for i in range(0, d, chunk):
             zz, yy, xx = torch.meshgrid(zs[i : i + chunk], ys, xs, indexing="ij")
             pts = torch.stack([zz, yy, xx], dim=-1).reshape(-1, 3)
-            out.append(self._model(self._to_backend_coords(pts)).reshape(-1, hh, ww))
+            out.append(self._query_backend(self._to_backend_coords(pts)).reshape(-1, hh, ww))
         return torch.cat(out, dim=0)
 
     def _materialize_obj(self) -> torch.Tensor:
@@ -1107,13 +1118,13 @@ class ObjectPtychoTomoBase(  # pyright: ignore[reportUnsafeMultipleInheritance] 
 
     def _sampled_positivity_loss(self, weight: float, num_samples: int = 4096) -> torch.Tensor:
         coords = self._sample_volume_coords(num_samples)
-        value = self._model(self._to_backend_coords(coords)).squeeze(-1)
+        value = self._query_backend(self._to_backend_coords(coords)).squeeze(-1)
         return weight * torch.relu(-value).mean()
 
     def _sampled_l1_loss(self, weight: float, num_samples: int = 4096) -> torch.Tensor:
         """Soft L1 sparsity: ``weight * mean(|density|)`` at randomly sampled coordinates."""
         coords = self._sample_volume_coords(num_samples)
-        value = self._model(self._to_backend_coords(coords)).squeeze(-1)
+        value = self._query_backend(self._to_backend_coords(coords)).squeeze(-1)
         return weight * value.abs().mean()
 
     def _sampled_log_sparsity_loss(
@@ -1121,7 +1132,7 @@ class ObjectPtychoTomoBase(  # pyright: ignore[reportUnsafeMultipleInheritance] 
     ) -> torch.Tensor:
         """Log sparsity: ``weight * mean(log(1 + |density| / eps))`` at sampled coordinates."""
         coords = self._sample_volume_coords(num_samples)
-        value = self._model(self._to_backend_coords(coords)).squeeze(-1)
+        value = self._query_backend(self._to_backend_coords(coords)).squeeze(-1)
         return weight * torch.log1p(value.abs() / eps).mean()
 
     def _sampled_tv3d_loss(self, weight: float, num_samples: int = 4096) -> torch.Tensor:
@@ -1136,14 +1147,14 @@ class ObjectPtychoTomoBase(  # pyright: ignore[reportUnsafeMultipleInheritance] 
         """
         real_dtype = getattr(torch, config.get("dtype_real"))
         coords = self._sample_volume_coords(num_samples)
-        value = self._model(self._to_backend_coords(coords)).squeeze(-1)
+        value = self._query_backend(self._to_backend_coords(coords)).squeeze(-1)
         loss = self._get_zero_loss_tensor()
         for axis in range(3):
             h = 2.0 / max(int(self.volume_shape[axis]), 2)  # one cubic-voxel step
             offset = torch.zeros(3, device=self.device, dtype=real_dtype)
             offset[axis] = h
             # the step is taken on the plain coordinates, so it stays one physical voxel
-            shifted = self._model(self._to_backend_coords(coords + offset)).squeeze(-1)
+            shifted = self._query_backend(self._to_backend_coords(coords + offset)).squeeze(-1)
             # L2 (squared) difference to match tomography; ptychography uses L1 (abs).
             loss = loss + weight * torch.mean((shifted - value) ** 2)
         return loss
@@ -1168,13 +1179,13 @@ class ObjectPtychoTomoBase(  # pyright: ignore[reportUnsafeMultipleInheritance] 
             raise ValueError(f"tv_l1_axes must name at least one of z, y, x; got {axes!r}")
         real_dtype = getattr(torch, config.get("dtype_real"))
         coords = self._sample_volume_coords(num_samples)
-        value = self._model(self._to_backend_coords(coords)).squeeze(-1)
+        value = self._query_backend(self._to_backend_coords(coords)).squeeze(-1)
         sq = torch.zeros_like(value)
         for axis in use:
             h = 2.0 * step / max(int(self.volume_shape[axis]), 2)
             offset = torch.zeros(3, device=self.device, dtype=real_dtype)
             offset[axis] = h
-            shifted = self._model(self._to_backend_coords(coords + offset)).squeeze(-1)
+            shifted = self._query_backend(self._to_backend_coords(coords + offset)).squeeze(-1)
             sq = sq + (shifted - value) ** 2
         return weight * (torch.sqrt(sq + eps**2) - eps).mean()
 
@@ -1357,6 +1368,11 @@ class ObjectKPlanesTomo(ObjectPtychoTomoBase):
     object grid and ``volume_shape`` (which only sets the materialization grid here).
     """
 
+    # Fused CUDA K-Planes lookup (``quantem.cuda``) for KPlanesTILTED backends: None = use it when
+    # installed, False = always pure torch, True = require it (error if missing). See
+    # :mod:`quantem.ptycho_tomography.fused_kplanes`.
+    _use_fused_kernel: bool | None = None
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # Pretraining state (volume-regression warm starts; K-Planes only).
@@ -1371,6 +1387,42 @@ class ObjectKPlanesTomo(ObjectPtychoTomoBase):
     @property
     def model(self) -> KPlanesType:
         return cast(KPlanesType, self._model)
+
+    @property
+    def use_fused_kernel(self) -> bool | None:
+        """Fused CUDA lookup for a KPlanesTILTED backend: None = when installed (default),
+        False = never, True = required."""
+        return self._use_fused_kernel
+
+    @use_fused_kernel.setter
+    def use_fused_kernel(self, use: bool | None) -> None:
+        if use and not fused_kernel_available():
+            raise ImportError(
+                "use_fused_kernel=True needs quantem-cuda (package quantem.cuda) with the tilted "
+                "K-Planes kernel"
+            )
+        self._use_fused_kernel = None if use is None else bool(use)
+
+    @property
+    def fused_kernel_active(self) -> bool:
+        """True when backend queries on a CUDA device go through the fused kernel."""
+        return (
+            self._use_fused_kernel is not False
+            and isinstance(self._model, KPlanesTILTED)
+            and fused_kernel_available()
+        )
+
+    def _query_backend(self, pts: torch.Tensor) -> torch.Tensor:
+        if not self.fused_kernel_active:
+            return self._model(pts)
+        # KPlanesTILTED.get_densities with the fused feature lookup
+        model = cast(KPlanesTILTED, self._model)
+        features = interpolate_ms_features_tilted_fused(
+            pts=pts.reshape(-1, 3),
+            ms_grids=model.ms_grid_levels(),
+            rotation_matrices=model.so3.as_matrix(),
+        )
+        return model.density_activation(model.sigma_net(features))
 
     def _plane_tv_loss(self, weight: float) -> torch.Tensor:
         """Total variation on the K-Planes **feature planes** themselves (dense, cheap).
