@@ -51,6 +51,21 @@ def test_orientation_histogram_places_and_folds_peaks():
     assert np.isclose((cols * weight[rows, cols]).sum() / 2.0, 9.5)
     assert np.isclose(hist[0, ..., 30].sum(), 2.0)
 
+    # one peak per scan row: every output row gets the same weight, the edge rows
+    # included (the old position clip moved the last scan row one pixel inward)
+    edge = _peaks({(r, 0): np.array([[0.25, theta, 1.0]]) for r in range(4)}, (4, 1))
+    for up in (1, 2):
+        hist = make_orientation_histogram(
+            edge,
+            [0.2, 0.3],
+            upsample_factor=up,
+            sigma_x=0,
+            sigma_y=0,
+            sigma_theta=0,
+            normalize=None,
+        )
+        assert np.allclose(hist[0].sum(axis=(1, 2)), 1.0 / up), (up, hist[0].sum(axis=(1, 2)))
+
 
 def test_count_maps_show_every_integer_count():
     cells = {(0, 0): np.full((7, 3), 0.25), (1, 1): np.full((1, 3), 0.25)}
