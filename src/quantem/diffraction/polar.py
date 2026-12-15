@@ -35,7 +35,7 @@ class PairDistributionFunction(AutoSerialize):
 
     - polar transform of the diffraction patterns
     - azimuthal averaging to obtain I(k)
-    - parametric background fit B(k) (Gaussian model in k² and k⁴)
+    - parametric background fit B(k) (by default a constant plus a power law)
     - reduced structure factor F(k) = 2π · k · [S(k) − 1]
     - windowed sine transform of F(k) to recover the reduced PDF G(r)
     - optional low-r correction of S(k) for a known density (Kaplow 1965 /
@@ -446,25 +446,29 @@ class PairDistributionFunction(AutoSerialize):
         Ik: torch.Tensor,
         kmin: float | None = None,
         kmax: float | None = None,
+        bg_model: str = "power",
+        num_power_laws: int = 1,
+        fk: NDArray | None = None,
+        bg_weight: str = "k/I",
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Fit a smooth background B(k) to a radial intensity curve I(k).
 
-        The background model is a constant plus two monotonically decaying
-        terms (adopted from py4DSTEM):
+        The default background model is a constant plus a power law,
 
-            B(k) = c
-                 + i0 * exp(-k^2 / (2 s0^2))
-                 + i1 * exp(-k^4 / (2 s1^4))
+            B(k) = c + a * (1 + k^2 / s^2)^(-p),
 
-        B(k) is later subtracted from I(k) to isolate the diffuse signal, and
-        f(k) = B(k) - c is used as the denominator in the structure factor
-        S(k) = 1 + [I(k) − B(k)] / f(k).
+        with every parameter positive, so f(k) = B(k) - c is positive and
+        decreases monotonically. B(k) is later subtracted from I(k) to isolate
+        the diffuse signal, and f(k) is used as the denominator in the
+        structure factor S(k) = 1 + [I(k) − B(k)] / f(k). A second power law,
+        the py4DSTEM Gaussian model, or tabulated scattering factors can be
+        chosen with bg_model (see :meth:`fit_bg_batched`).
 
-        The five parameters are fit by weighted least squares over k in [kmin, kmax].
-        Each residual is weighted by a sin² low-k taper that downweights the central
-        beam, divided by a linear factor that falls with k so that higher k counts
-        more (see :meth:`fit_bg_batched`). This is the single-curve convenience over
+        The parameters are fit by weighted least squares over k in [kmin, kmax].
+        By default each residual is weighted by k / I(k), the error in F(k), times
+        a sin² low-k taper that downweights the central beam. This is the
+        single-curve convenience over
         :meth:`fit_bg_batched`, which holds the torch-native Levenberg-Marquardt solver.
 
         Parameters
@@ -476,6 +480,8 @@ class PairDistributionFunction(AutoSerialize):
             Restrict the fit to k in [kmin, kmax]. The returned B(k) is
             still evaluated over the full k axis. If None, the full k
             range is used.
+        bg_model, num_power_laws, fk, bg_weight
+            Background model and fit weighting, see :meth:`fit_bg_batched`.
 
         Returns
         -------
@@ -487,7 +493,15 @@ class PairDistributionFunction(AutoSerialize):
         """
         # A single curve is just a batch of one
         Ik_row = torch.as_tensor(Ik)[None, :]
-        bg_stack, f_stack = self.fit_bg_batched(Ik_row, kmin=kmin, kmax=kmax)
+        bg_stack, f_stack = self.fit_bg_batched(
+            Ik_row,
+            kmin=kmin,
+            kmax=kmax,
+            bg_model=bg_model,
+            num_power_laws=num_power_laws,
+            fk=fk,
+            bg_weight=bg_weight,
+        )
         self.bg, self.f = bg_stack[0], f_stack[0]
         return self.bg, self.f
 
@@ -496,19 +510,17 @@ class PairDistributionFunction(AutoSerialize):
         Ik_stack: torch.Tensor,
         kmin: float | None = None,
         kmax: float | None = None,
+        bg_model: str = "power",
+        num_power_laws: int = 1,
+        fk: NDArray | None = None,
+        bg_weight: str = "k/I",
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fit B(k) for a stack of N radial curves at once (vectorized LM).
+        """Fit B(k) for a stack of N radial curves at once.
 
         The fit minimises ``sum_k [w(k) * (B(k) - I(k))]^2`` over k in
-        [kmin, kmax], with the residual weight
-
-            w(k) = taper(k) / (k_end - 0.9 * k + dk)
-
-        Here ``taper`` rises as sin² from 0 at kmin to 1 at kmin + 0.25 1/A
-        (points where it is below 1e-4 get zero weight), and ``k_end`` is the
-        last k of the fit range. The weighting scheme follows the background fit
-        in py4DSTEM. All N curves are fit together in a single solve rather
-        than one at a time.
+        [kmin, kmax], by batched Levenberg-Marquardt on the log of the
+        (positive) parameters, or by linear least squares for "known". All N
+        curves are fit together.
 
         Parameters
         ----------
@@ -516,6 +528,29 @@ class PairDistributionFunction(AutoSerialize):
             (N, Nk) radial means, one row per curve.
         kmin, kmax
             Fit range.
+        bg_model
+            "power" (default): B(k) = c + sum_i a_i (1 + k^2 / s_i^2)^(-p_i), with
+            num_power_laws (1 or 2) terms. Every parameter is positive, so the
+            single-scattering term f(k) = B(k) - c is positive and decreases
+            monotonically, and it falls off as a power of k like the atomic
+            scattering factors rather than exponentially.
+            "known": B(k) = N fk(k)^2 + c, the standard normalization by the
+            composition-averaged scattering factor, for a known composition.
+            Only N >= 0 and c >= 0 are fit.
+            "gaussian": B(k) = c + i0 exp(-k^2 / 2 s0^2) + i1 exp(-k^4 / 2 s1^4),
+            the py4DSTEM model, which falls off too fast to follow the atomic
+            scattering factors at high k.
+        fk
+            Mean atomic scattering factor <f(k)> on the k axis of the polar
+            data, or a function of k (1/A), required for bg_model="known".
+            For several elements pass sqrt(<f^2>).
+        bg_weight
+            Residual weight w(k), always times a sin² taper that rises from 0 at
+            kmin to 1 at kmin + 0.25 1/A to suppress the central-beam tail.
+            "k/I" (default): k / I(k), the error in F(k) = k [I(k) - B(k)] / f(k)
+            for B close to I; I(k) is floored at 1e-3 of its median so empty
+            bins (e.g. a beam stop) cannot dominate. "k": k.
+            "py4dstem": 1 / (k_end - 0.9 k + dk), with k_end the end of the fit range.
 
         Returns
         -------
@@ -523,131 +558,85 @@ class PairDistributionFunction(AutoSerialize):
             Each (N, Nk) float32: fitted background and f(k) = B(k) - c per row.
         """
         k = torch.as_tensor(self.qq, dtype=torch.float64, device=self.device)
-        if kmin is None:
-            kmin = float(k.min())
-        if kmax is None:
-            kmax = float(k.max())
-        k2 = k**2
+        kmin = float(k.min()) if kmin is None else kmin
+        kmax = float(k.max()) if kmax is None else kmax
         fit_mask = (k >= kmin) & (k <= kmax)
-        k2_fit = k2[fit_mask]  # (Nf,)
         k_fit = k[fit_mask]
-        dk = k[1] - k[0]
-        # Residual weights over the fit window (length Nf): a sin^2 taper over the
-        # first 0.25 1/A above kmin suppresses the central-beam tail, and dividing
-        # by a line that falls with k favours high k.
-        taper = torch.sin(0.5 * torch.pi * torch.clamp((k_fit - kmin) / 0.25, 0.0, 1.0)) ** 2
-        resid_weights = torch.where(taper > 1e-4, taper, 0.0) / (k_fit[-1] - 0.9 * k_fit + dk)
         Ik = torch.as_tensor(Ik_stack, dtype=torch.float64, device=self.device)
         Ik_fit = Ik[:, fit_mask].clamp(min=1e-10)  # (N, Nf)
-        n = Ik_fit.shape[0]  # number of Ik in batch
 
-        # Build Jacobian
-        # Initial guesses: constant = min(I), amplitudes = median(I) - min(I), widths = mean(k).
-        c0 = Ik_fit.amin(dim=1)  # (N,)
-        amp = (Ik_fit.median(dim=1).values - c0).clamp(min=1e-10)  # (N,)
-        sig = torch.full((n,), max(float(k.mean()), 1e-3), dtype=torch.float64, device=self.device)
-        init = torch.stack([c0.clamp(min=1e-10), amp, sig, amp, sig], dim=1)  # (N, 5)
-        # exp(theta) = parameters ensures that they remain positive
-        theta = torch.log(init)
+        taper = torch.sin(0.5 * torch.pi * torch.clamp((k_fit - kmin) / 0.25, 0.0, 1.0)) ** 2
+        taper = torch.where(taper > 1e-4, taper, 0.0)
+        if bg_weight == "k/I":
+            floor = 1e-3 * Ik_fit.median(dim=1, keepdim=True).values
+            weights = taper * k_fit / torch.maximum(Ik_fit, floor)
+        elif bg_weight == "k":
+            weights = (taper * k_fit).expand_as(Ik_fit)
+        elif bg_weight == "py4dstem":
+            weights = (taper / (k_fit[-1] - 0.9 * k_fit + (k[1] - k[0]))).expand_as(Ik_fit)
+        else:
+            raise ValueError(f"bg_weight must be 'k/I', 'k' or 'py4dstem', got {bg_weight!r}")
+        weights = weights / weights.amax(dim=1, keepdim=True)  # (N, Nf), one row per curve
 
-        def _rj(theta: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            """Batched residual (N, Nf) and analytic Jacobian (N, Nf, 5).
+        if bg_model == "known":
+            if fk is None:
+                raise ValueError("bg_model='known' needs fk, the scattering factor on the k axis")
+            fk = fk(np.asarray(self.qq, dtype=float)) if callable(fk) else fk
+            f2 = torch.as_tensor(np.asarray(fk), dtype=torch.float64, device=self.device) ** 2
+            basis = torch.stack([f2[fit_mask], torch.ones_like(k_fit)], dim=1)  # (Nf, 2)
+            coef = torch.linalg.lstsq(
+                basis[None] * weights[:, :, None], (Ik_fit * weights)[:, :, None]
+            ).solution[:, :, 0]  # (N, 2)
+            c = coef[:, 1].clamp(min=0.0)
+            # refit the scale alone where the constant was clamped to zero
+            w2f = weights**2 * f2[fit_mask]
+            scale = torch.where(
+                coef[:, 1] < 0, (Ik_fit * w2f).sum(1) / (w2f * f2[fit_mask]).sum(1), coef[:, 0]
+            ).clamp(min=1e-30)
+            f = scale[:, None] * f2[None, :]
+            return (f + c[:, None]).to(dtype=torch.float32), f.to(dtype=torch.float32)
 
-            Model B(k):
-                B(k) = c + i0 * E0 + i1 * E1
-                where:
-                    E0 = exp(-k^2 / (2 s0^2))
-                    E1 = exp(-k^4 / (2 s1^4))
-            """
-            c, i0, s0, i1, s1 = torch.exp(theta).unbind(dim=1)  # each (N,)
-            E0 = torch.exp(
-                torch.clamp(-k2_fit[None, :] / (2.0 * s0[:, None] ** 2), min=-100.0, max=0.0)
-            )
-            E1 = torch.exp(
-                torch.clamp(
-                    -(k2_fit[None, :] ** 2) / (2.0 * s1[:, None] ** 4), min=-100.0, max=0.0
-                )
-            )
-            B = c[:, None] + i0[:, None] * E0 + i1[:, None] * E1
-            w = resid_weights[None, :]  # residual weights, broadcast over the batch
-            r = (B - Ik_fit) * w
-            t0 = i0[:, None] * E0
-            t1 = i1[:, None] * E1
-            jac = torch.stack(
-                [
-                    c[:, None] * w,
-                    t0 * w,
-                    t0 * (k2_fit[None, :] / s0[:, None] ** 2) * w,
-                    t1 * w,
-                    t1 * (2.0 * k2_fit[None, :] ** 2 / s1[:, None] ** 4) * w,
-                ],
-                dim=2,
-            )
-            return r, jac
+        c0 = Ik_fit.amin(dim=1).clamp(min=1e-10)
+        if bg_model == "power":
+            if num_power_laws not in (1, 2):
+                raise ValueError("num_power_laws must be 1 or 2")
+            amp = (Ik_fit[:, 0] - c0).clamp(min=1e-10)
+            cols = [c0]  # a steep term near the central beam and a slower tail
+            for s0, p0 in [(0.3, 2.0), (1.0, 1.0)][:num_power_laws]:
+                cols += [amp / num_power_laws, torch.full_like(c0, s0), torch.full_like(c0, p0)]
 
-        def _loss(theta: torch.Tensor) -> torch.Tensor:
-            r, _ = _rj(theta)
-            return (r * r).sum(dim=1)  # (N,)
+            def model(theta, kk):
+                par = torch.exp(theta)  # [c, a_1, s_1, p_1, (a_2, s_2, p_2)]
+                B = par[0] + 0 * kk
+                for i in range(num_power_laws):
+                    B = B + par[1 + 3 * i] * (1.0 + kk**2 / par[2 + 3 * i] ** 2) ** (
+                        -par[3 + 3 * i]
+                    )
+                return B
 
-        # Batched Levenberg-Marquardt, replaces scipy.curve_fit.
-        # recompute Jacobian every iteration and take one step, accepting
-        # per-curve where the loss improved. lamba is adapted per-curve
-        # over the course of fitting (decrease on accept toward Gauss-Newton,
-        # increase on reject toward gradient descent). Converged curves simply stop being updated.
-        lam = torch.ones(n, dtype=torch.float64, device=self.device)
-        loss = _loss(theta)
-        eye = 1e-12 * torch.eye(5, dtype=torch.float64, device=self.device)
-        max_log_step = 1.0
-        for _ in range(200):  # outer loop: recompute the Jacobian at the current theta
-            r, jac = _rj(theta)
-            JtJ = torch.einsum("nki,nkj->nij", jac, jac)  # (N, 5, 5)
-            Jtr = torch.einsum("nki,nk->ni", jac, r)  # (N, 5)
-            diag = torch.diagonal(JtJ, dim1=1, dim2=2).clamp(min=1e-12)  # (N, 5)
-            theta_base = theta  # all trial steps start from here this iter
-            prev_loss = loss
-            accepted = torch.zeros(n, dtype=torch.bool, device=self.device)
-            # inner loop: per-curve lambda search. increase damping and retry until
-            # each curve finds a downhill step
-            for _ in range(30):
-                A = JtJ + lam[:, None, None] * torch.diag_embed(diag) + eye
-                delta = torch.linalg.solve(A, Jtr)  # (N, 5)
-                # shrink the step if largest component exceeds max_log_step
-                step_scale = (max_log_step / delta.abs().amax(dim=1).clamp(min=1e-30)).clamp(
-                    max=1.0
-                )
-                theta_trial = theta_base - delta * step_scale[:, None]
-                loss_trial = _loss(theta_trial)
-                # accept improvements per-curve
-                improved = torch.isfinite(loss_trial) & (loss_trial < loss) & (~accepted)
-                theta = torch.where(improved[:, None], theta_trial, theta)
-                loss = torch.where(improved, loss_trial, loss)
-                accepted = accepted | improved
-                # Accepted curves relax lambda (toward Gauss-Newton), curves not accepted tighten it (toward gradient descent).
-                lam = torch.where(
-                    improved,
-                    (lam * 0.3).clamp(min=1e-12),
-                    torch.where(~accepted, (lam * 3.0).clamp(max=1e12), lam),
-                )
-                if bool(accepted.all()):
-                    break
-            if not bool(accepted.any()):
-                break  # no curve found a downhill step -> all converged / stuck
-            # Stop once every curve's relative improvement is negligible.
-            rel = (prev_loss - loss) / (prev_loss + 1e-30)
-            if float(rel.max()) < 1e-9:
-                break
+        elif bg_model == "gaussian":
+            amp = (Ik_fit.median(dim=1).values - c0).clamp(min=1e-10)
+            sig = torch.full_like(c0, max(float(k.mean()), 1e-3))
+            cols = [c0, amp, sig, amp, sig]
 
-        # Evaluate B(k) over the full k-range (not just k_fit) for every curve
+            def model(theta, kk):
+                c, i0, s0, i1, s1 = torch.exp(theta)
+                E0 = torch.exp(torch.clamp(-(kk**2) / (2.0 * s0**2), min=-100.0, max=0.0))
+                E1 = torch.exp(torch.clamp(-(kk**4) / (2.0 * s1**4), min=-100.0, max=0.0))
+                return c + i0 * E0 + i1 * E1
+
+        else:
+            raise ValueError(f"bg_model must be 'power', 'known' or 'gaussian', got {bg_model!r}")
+
+        theta = _levenberg_marquardt(
+            lambda th, I_row, w_row: (model(th, k_fit) - I_row) * w_row,
+            torch.log(torch.stack(cols, dim=1)),
+            Ik_fit,
+            weights,
+        )
         with torch.no_grad():
-            c, i0, s0, i1, s1 = torch.exp(theta).unbind(dim=1)
-            E0 = torch.exp(
-                torch.clamp(-k2[None, :] / (2.0 * s0[:, None] ** 2), min=-100.0, max=0.0)
-            )
-            E1 = torch.exp(
-                torch.clamp(-(k2[None, :] ** 2) / (2.0 * s1[:, None] ** 4), min=-100.0, max=0.0)
-            )
-            bg = c[:, None] + i0[:, None] * E0 + i1[:, None] * E1  # (N, Nk)
-            f = (bg - c[:, None]).clamp(min=1e-10 * bg.amax(dim=1, keepdim=True))
+            bg = torch.stack([model(th, k) for th in theta])  # (N, Nk)
+            f = (bg - torch.exp(theta[:, :1])).clamp(min=1e-10 * bg.amax(dim=1, keepdim=True))
         return bg.to(dtype=torch.float32), f.to(dtype=torch.float32)
 
     def calculate_Gr(
@@ -666,6 +655,10 @@ class PairDistributionFunction(AutoSerialize):
         r_cut: float = 0.8,
         max_iter: int = 6,
         returnval: bool = False,
+        bg_model: str = "power",
+        num_power_laws: int = 1,
+        fk: NDArray | None = None,
+        bg_weight: str = "k/I",
     ) -> list[NDArray] | None:
         """
         Calculate the reduced pair distribution function G(r) from a 4D-STEM dataset.
@@ -726,6 +719,10 @@ class PairDistributionFunction(AutoSerialize):
             :meth:`damp_origin_oscillations`.
         returnval : bool, optional
             If True, return ``[r, G(r)]`` as numpy arrays.
+        bg_model, num_power_laws, fk, bg_weight : optional
+            Background model: "power" with 1 (default) or 2 power laws,
+            "gaussian", or "known" with the scattering factor fk; see
+            :meth:`fit_bg_batched`. bg_weight sets the fit weighting.
 
         Returns
         -------
@@ -774,7 +771,15 @@ class PairDistributionFunction(AutoSerialize):
         else:
             Ik = self.calculate_radial_mean(mask_realspace=mask_bool, returnval=True)
         # always refit the background fit bc it is cheap
-        bg, f = self.fit_bg(Ik, self.kmin_fit, self.kmax_fit)
+        bg, f = self.fit_bg(
+            Ik,
+            self.kmin_fit,
+            self.kmax_fit,
+            bg_model=bg_model,
+            num_power_laws=num_power_laws,
+            fk=fk,
+            bg_weight=bg_weight,
+        )
         # prevent division by near-zero values which cause NaNs at high k
         f_safe = torch.clamp(f, min=1e-10 * f.max())
 
@@ -842,15 +847,25 @@ class PairDistributionFunction(AutoSerialize):
         r_step: float = 0.02,
         chunk_size: int = 16384,
         returnval: bool = False,
+        bg_model: str = "power",
+        num_power_laws: int = 1,
+        fk: NDArray | None = None,
+        bg_weight: str = "k/I",
     ) -> list[NDArray] | None:
         """
         Calculate the reduced PDF G(r) at every probe position.
 
         Each position's I(k) goes through the same steps as in :meth:`calculate_Gr`:
-        background fit, F(k), k window and sine transform. Frequency filtering and the
-        low-r correction are not applied. The per-position G(r) is the input for
-        :class:`~quantem.diffraction.PDFUnmixing`, and the per-position background B(k)
-        sets a support membrane's weight there.
+        background fit, F(k), k window and sine transform. The optional low/highpass
+        filtering and low-r correction (``damp_origin_oscillations``) of
+        :meth:`calculate_Gr` are not applied, so each G(r) is what :meth:`calculate_Gr`
+        gives with them off. Reference curves for unmixing must be processed the same
+        way, e.g. taken as region means of this map.
+
+        The G(r) map is the input for :class:`~quantem.diffraction.PDFUnmixing`. The
+        background map is kept as well: its level at each position follows the total
+        scattering there, from which ``PDFUnmixing.fit_membrane`` sets a support
+        membrane's weight.
 
         Stored attributes:
         * self.Ik_map, self.bg_map: (scan_row, scan_col, Nk)
@@ -865,6 +880,8 @@ class PairDistributionFunction(AutoSerialize):
             Number of positions whose backgrounds are fitted together, to limit memory.
         returnval : bool, optional
             If True, return ``[r, G(r) map]`` as numpy arrays.
+        bg_model, num_power_laws, fk, bg_weight : optional
+            Background model and fit weighting, as in :meth:`calculate_Gr`.
 
         Returns
         -------
@@ -891,7 +908,15 @@ class PairDistributionFunction(AutoSerialize):
             ]
         ).reshape(-1, n_k)  # (N, Nk)
         fits = [
-            self.fit_bg_batched(Ik[i : i + chunk_size], self.kmin_fit, self.kmax_fit)
+            self.fit_bg_batched(
+                Ik[i : i + chunk_size],
+                self.kmin_fit,
+                self.kmax_fit,
+                bg_model=bg_model,
+                num_power_laws=num_power_laws,
+                fk=fk,
+                bg_weight=bg_weight,
+            )
             for i in range(0, len(Ik), chunk_size)
         ]
         bg, f = (torch.cat(parts) for parts in zip(*fits))  # each (N, Nk)
@@ -1519,3 +1544,57 @@ class PairDistributionFunction(AutoSerialize):
         if not np.any(m):
             raise ValueError("Requested plot range contains no data.")
         return x[m], y[m]
+
+
+def _levenberg_marquardt(residual, theta, data, weights, max_iter: int = 200, tol: float = 1e-9):
+    """
+    Batched Levenberg-Marquardt. residual(theta_row, data_row, weight_row)
+    returns one curve's weighted residual; theta is (N, P), one parameter row
+    per curve. The Jacobian comes from autodiff. Each curve keeps its own
+    damping, which falls toward Gauss-Newton when a step lowers its loss and
+    rises toward gradient descent when it does not; converged curves stop
+    moving.
+    """
+    res_fn = torch.func.vmap(residual)
+    jac_fn = torch.func.vmap(torch.func.jacrev(residual))
+    n, n_par = theta.shape
+
+    def loss_fn(th):
+        r = res_fn(th, data, weights)
+        return (r * r).sum(dim=1)
+
+    lam = torch.ones(n, dtype=theta.dtype, device=theta.device)
+    loss = loss_fn(theta)
+    eye = 1e-12 * torch.eye(n_par, dtype=theta.dtype, device=theta.device)
+    for _ in range(max_iter):
+        r = res_fn(theta, data, weights)
+        jac = jac_fn(theta, data, weights)  # (N, Nf, P)
+        JtJ = torch.einsum("nki,nkj->nij", jac, jac)
+        Jtr = torch.einsum("nki,nk->ni", jac, r)
+        diag = torch.diagonal(JtJ, dim1=1, dim2=2).clamp(min=1e-12)
+        theta_base, prev_loss = theta, loss
+        accepted = torch.zeros(n, dtype=torch.bool, device=theta.device)
+        for _ in range(30):  # per-curve damping search
+            delta = torch.linalg.solve(
+                JtJ + lam[:, None, None] * torch.diag_embed(diag) + eye, Jtr
+            )
+            # limit the largest log-parameter step to 1
+            step = (1.0 / delta.abs().amax(dim=1).clamp(min=1e-30)).clamp(max=1.0)
+            theta_trial = theta_base - delta * step[:, None]
+            loss_trial = loss_fn(theta_trial)
+            improved = torch.isfinite(loss_trial) & (loss_trial < loss) & (~accepted)
+            theta = torch.where(improved[:, None], theta_trial, theta)
+            loss = torch.where(improved, loss_trial, loss)
+            accepted = accepted | improved
+            lam = torch.where(
+                improved,
+                (lam * 0.3).clamp(min=1e-12),
+                torch.where(~accepted, (lam * 3.0).clamp(max=1e12), lam),
+            )
+            if bool(accepted.all()):
+                break
+        if not bool(accepted.any()):
+            break  # no curve found a downhill step
+        if float(((prev_loss - loss) / (prev_loss + 1e-30)).max()) < tol:
+            break
+    return theta
