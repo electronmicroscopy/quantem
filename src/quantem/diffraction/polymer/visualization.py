@@ -21,6 +21,7 @@ from quantem.diffraction.polymer.ice import (
     IceFlaggerParams,
     compute_intensity_threshold,
 )
+from quantem.diffraction.polymer.orientation import radial_profile
 
 
 def save_peak_figures(
@@ -646,3 +647,61 @@ def orientation_histograms(
         fig.savefig(fig_path, bbox_inches="tight")
     plt.show()
     return hists
+
+
+def plot_radial_profile(
+    peaks: Vector,
+    windows=None,
+    centers=None,
+    lines: dict | None = None,
+    num_bins=200,
+    q_range=None,
+    mode="intensity",
+    log_scale=False,
+    show_d_spacing=False,
+    figax=None,
+):
+    """Plot the radial profile with peak windows, centers and reference lines.
+
+    Parameters
+    ----------
+    peaks : Vector
+        Polar peaks with fields ``(q, theta, intensity)``.
+    windows : np.ndarray, optional
+        ``(n, 2)`` q windows, shaded with the profile filled inside them.
+    centers : np.ndarray, optional
+        Family centers, drawn as lines.
+    lines : dict, optional
+        ``{label: q values}`` reference lines, e.g. known reflections.
+    mode, num_bins, q_range
+        As in :func:`~quantem.diffraction.polymer.orientation.radial_profile`.
+    log_scale : bool
+        Logarithmic intensity axis.
+    show_d_spacing : bool
+        Add a d-spacing axis on top.
+    figax : (Figure, Axes), optional
+        Draw into existing axes.
+    """
+    q, profile = radial_profile(peaks, num_bins, q_range, mode)
+    fig, ax = plt.subplots(figsize=(7, 4)) if figax is None else figax
+    ax.plot(q, profile, color="black", lw=1.5)
+    base = profile[profile > 0].min() if log_scale and np.any(profile > 0) else 0
+    for i, (lo, hi) in enumerate(np.atleast_2d(windows) if windows is not None else []):
+        inside = (q >= lo) & (q <= hi)
+        ax.axvspan(lo, hi, color="tab:red", alpha=0.2, lw=0, label="windows" if i == 0 else None)
+        ax.fill_between(q[inside], base, profile[inside], color="tab:red", alpha=0.5)
+    for i, c in enumerate(np.atleast_1d(centers) if centers is not None else []):
+        ax.axvline(c, color="tab:red", lw=1.5, label="centers" if i == 0 else None)
+    colors = plt.cm.tab10(np.arange(len(lines or {})) % 10)
+    for color, (label, values) in zip(colors, (lines or {}).items()):
+        for j, v in enumerate(np.atleast_1d(values)):
+            ax.axvline(v, color=color, ls="--", lw=1, label=label if j == 0 else None)
+    if log_scale:
+        ax.set_yscale("log")
+    if show_d_spacing:
+        inv = (lambda x: 1 / np.clip(x, 1e-12, None), lambda x: 1 / np.clip(x, 1e-12, None))
+        ax.secondary_xaxis("top", functions=inv).set_xlabel("d-spacing (A)")
+    ax.set(xlabel="q (1/A)", ylabel="peak intensity" if mode == "intensity" else "peak count")
+    if windows is not None or centers is not None or lines:
+        ax.legend(fontsize=8)
+    return fig, ax
