@@ -13,7 +13,7 @@ from quantem.core.ml.cnn import CNN2d
 from quantem.core.utils.utils import electron_wavelength_angstrom
 from quantem.diffraction.bragg_vectors import PEAK_FIELDS
 from quantem.diffraction.calibration import _ellipse_matrix, ellipse_from_axes, q_to_r_matrix
-from quantem.diffraction.polymer import BraggPeaksPolymer
+from quantem.diffraction.polymer.peaks import BraggPeaksPolymer
 
 
 class _BatchEcho(torch.nn.Module):
@@ -136,7 +136,7 @@ def test_pixel_size_from_detector_units():
 
 
 def test_detect_ice_measures_widths_on_the_patterns():
-    from quantem.diffraction.polymer_ice import IceFlaggerParams
+    from quantem.diffraction.polymer.ice import IceFlaggerParams
 
     detector, radius = (96, 96), 30.0
     pixel_size = 1.61 / radius  # the ice ring at q_target
@@ -198,7 +198,7 @@ def test_save_records_the_model_instead_of_its_weights(tmp_path):
 
 def test_save_peak_figures_marks_the_peaks_on_the_polar_transform(tmp_path):
     from quantem.diffraction.polar_transform import polar_transform
-    from quantem.diffraction.polymer_visualization import _ellipse_axes, _polar_coords
+    from quantem.diffraction.polymer.visualization import _ellipse_axes, _polar_coords
 
     origin, ellipse = np.array([40.3, 38.7]), ellipse_from_axes(1.1, 0.9, 25.0)
     rows, cols = np.mgrid[:80, :80].astype(float)

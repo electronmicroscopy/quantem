@@ -4,7 +4,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from quantem.core.datastructures import Vector
-from quantem.diffraction.polymer_orientation import (
+from quantem.diffraction.polymer.orientation import (
     estimate_peak_windows,
     make_flowline_map,
     make_orientation_histogram,

@@ -288,7 +288,7 @@ class BraggPeaksPolymer(BraggVectors):
     def save_peak_figures(self, ry: int, rx: int, intensity_map=None, **kwargs) -> list[Path]:
         """Save the scan map, the pattern and its polar transform at one position, with the peaks.
 
-        See :func:`~quantem.diffraction.polymer_visualization.save_peak_figures` for
+        See :func:`~quantem.diffraction.polymer.visualization.save_peak_figures` for
         the figures and the styling options.
 
         Parameters
@@ -299,14 +299,14 @@ class BraggPeaksPolymer(BraggVectors):
             Scan image to mark the position on, e.g. a flowline image; defaults to
             the number of peaks at each position.
         **kwargs
-            Passed to :func:`~quantem.diffraction.polymer_visualization.save_peak_figures`.
+            Passed to :func:`~quantem.diffraction.polymer.visualization.save_peak_figures`.
 
         Returns
         -------
         list of Path
             The files written.
         """
-        from quantem.diffraction.polymer_visualization import save_peak_figures
+        from quantem.diffraction.polymer.visualization import save_peak_figures
 
         if self.peaks is None:
             raise RuntimeError("Run find_peaks_model() first.")
@@ -563,7 +563,7 @@ class BraggPeaksPolymer(BraggVectors):
         return out
 
     def detect_ice(self, params=None, measure_widths: bool | None = None, peaks=None):
-        """Flag crystalline-ice peaks; see :func:`~quantem.diffraction.polymer_ice.detect_ice`.
+        """Flag crystalline-ice peaks; see :func:`~quantem.diffraction.polymer.ice.detect_ice`.
 
         Parameters
         ----------
@@ -577,7 +577,7 @@ class BraggPeaksPolymer(BraggVectors):
             Polar peaks to test, e.g. from :meth:`measure_peak_widths`; defaults to
             :meth:`polar_peaks`.
         """
-        from quantem.diffraction import polymer_ice
+        from quantem.diffraction.polymer import ice as polymer_ice
 
         params = polymer_ice.IceFlaggerParams() if params is None else params
         peaks = self.polar_peaks() if peaks is None else peaks
@@ -593,7 +593,7 @@ class BraggPeaksPolymer(BraggVectors):
         """Polar peaks with their radial and annular widths, measured on the patterns.
 
         Only peaks in the ice q window of ``params`` are measured; the rest are
-        NaN. See :func:`~quantem.diffraction.polymer_ice.measure_peak_widths`.
+        NaN. See :func:`~quantem.diffraction.polymer.ice.measure_peak_widths`.
 
         Parameters
         ----------
@@ -607,7 +607,7 @@ class BraggPeaksPolymer(BraggVectors):
         Vector
             ``peaks`` with ``width_q`` (1/Angstrom) and ``width_theta`` (radians) fields.
         """
-        from quantem.diffraction.polymer_ice import IceFlaggerParams
+        from quantem.diffraction.polymer.ice import IceFlaggerParams
 
         params = IceFlaggerParams() if params is None else params
         return self._add_peak_widths(self.polar_peaks() if peaks is None else peaks, params)
@@ -616,7 +616,7 @@ class BraggPeaksPolymer(BraggVectors):
 
     def _add_peak_widths(self, peaks: Vector, params) -> Vector:
         """``peaks`` with ``width_q`` and ``width_theta`` measured on the patterns."""
-        from quantem.diffraction.polymer_ice import measure_peak_widths
+        from quantem.diffraction.polymer.ice import measure_peak_widths
 
         if self.calibration is not None:
             pixel_size, ellipse = self.calibration.pixel_size, self.calibration.ellipse

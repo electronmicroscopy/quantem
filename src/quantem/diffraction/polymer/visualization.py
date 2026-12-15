@@ -16,7 +16,7 @@ from scipy.ndimage import gaussian_filter
 from quantem.core.datastructures import Vector
 from quantem.core.datastructures.dataset4dstem import Dataset4dstem
 from quantem.diffraction.polar_transform import polar_transform
-from quantem.diffraction.polymer_ice import (
+from quantem.diffraction.polymer.ice import (
     IceDetectionResult,
     IceFlaggerParams,
     compute_intensity_threshold,
@@ -595,7 +595,7 @@ def orientation_histograms(
         ``(scan_row, scan_col, num_theta)`` histograms keyed ``"all"``, ``"kept"``
         and ``"removed"``.
     """
-    from quantem.diffraction.polymer_orientation import make_orientation_histogram
+    from quantem.diffraction.polymer.orientation import make_orientation_histogram
 
     p = IceFlaggerParams() if params is None else params
     window = (p.q_target_invA - p.dq_invA, p.q_target_invA + p.dq_invA)
