@@ -1,4 +1,5 @@
 from quantem.diffraction.polar import PairDistributionFunction as PairDistributionFunction
+from quantem.diffraction.pdf_unmixing import PDFUnmixing as PDFUnmixing
 from quantem.diffraction.bragg_vectors import BraggVectors as BraggVectors
 from quantem.diffraction.crystal import Crystal as Crystal
 from quantem.diffraction.crystal_map import CrystalMap as CrystalMap
