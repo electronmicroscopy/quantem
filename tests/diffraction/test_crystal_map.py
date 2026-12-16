@@ -11,10 +11,10 @@ import torch
 from ase.build import bulk
 
 from quantem.core.datastructures.vector import Vector
+from quantem.core.utils.rotations import misorientation_angle_deg, quat_from_axis_angle
 from quantem.diffraction.crystal import Crystal
 from quantem.diffraction.crystal_map import CrystalMap
 from quantem.diffraction.orientation import OrientationMap
-from quantem.diffraction.rotations import misorientation_angle_deg, quat_from_axis_angle
 
 Q_ALPHA = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float64)
 Q_BETA = quat_from_axis_angle(
@@ -137,6 +137,20 @@ def test_plot_phase_majority_filter_blacks_out_removed_positions(two_phase):
         plt.close(fig)
     finally:
         pm.phase_index = saved
+
+
+def test_plot_phase_scalebar_keeps_scan_calibration(two_phase, monkeypatch):
+    with pytest.warns(UserWarning, match="no length calibration"):
+        fig, _ = two_phase.plot_phase(scalebar={"display_units": "nm"})
+    plt.close(fig)
+    peaks = {"scan_sampling": 20.0, "scan_units": "Å"}
+    monkeypatch.setitem(two_phase.orientation_maps[0].metadata, "peaks", peaks)
+    fig, ax = two_phase.plot_phase(scalebar={"display_units": "nm", "loc": "upper left"})
+    bar = ax.artists[-1]
+    labels = [t.get_text() for t in bar.findobj(plt.Text)]
+    assert any(t.endswith(" nm") for t in labels), labels
+    assert bar.loc == 2, "loc from the dict is honored"
+    plt.close(fig)
 
 
 def test_plot_phase_cycles_colors_past_the_palette(two_phase):

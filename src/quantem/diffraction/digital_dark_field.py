@@ -57,6 +57,10 @@ from matplotlib.collections import EllipseCollection
 from matplotlib.colors import hsv_to_rgb
 
 from quantem.core.utils.clustering import cluster_vector, dbscan  # noqa: F401
+from quantem.core.visualization.visualization_utils import (  # noqa: F401
+    array_to_rgba,
+    color_wheel,
+)
 
 
 def _scan_cells(vector) -> np.ndarray:
@@ -890,61 +894,63 @@ def composite_ddf(
     colors=None,
     gamma: float = 0.33,
     normalize: str = "each",
+    mode: str | None = None,
 ) -> np.ndarray:
     """Blend a stack of DDF images into one RGB composite.
+
+    Image k gets the hue at angle 2 pi k / K of color_wheel, and its scaled
+    intensity sets the brightness as the radius does on the wheel, so
+    color_wheel(gamma=gamma, mode=mode) is the legend of the composite.
 
     Parameters
     ----------
     images : np.ndarray
         (K, R, C) cluster images.
     colors : array-like | None
-        (K, 3) RGB color per image; defaults to evenly spaced hues.
+        (K, 3) RGB color per image, scaled by the image intensity. None uses
+        evenly spaced hues of `mode`.
     gamma : float, default=0.33
         Power scaling applied to each normalized image before coloring.
     normalize : {"each", "global"}
         Normalize each image to its own maximum, or all to the stack max.
+    mode : {"perceptual", "hsv"}, optional
+        "perceptual" colors each image with array_to_rgba (CIECAM02 hue at
+        constant lightness), like show_2d for complex arrays. "hsv" uses HSV
+        hues. None (default) is "perceptual", or `colors` when given.
 
     Returns
     -------
     np.ndarray
         (R, C, 3) RGB image in [0, 1].
     """
-    K = images.shape[0]
-    if colors is None:
-        hues = np.linspace(0, 1, K, endpoint=False)
-        colors = hsv_to_rgb(np.stack([hues, np.ones(K), np.ones(K)], axis=1))
-    colors = np.asarray(colors, dtype=float)
+    if colors is not None and mode is not None:
+        raise ValueError(f"colors sets its own colors; it cannot be used with mode={mode!r}")
+    if mode is None:
+        mode = "perceptual" if colors is None else "colors"
+    elif mode not in ("perceptual", "hsv"):
+        raise ValueError(f"mode must be 'perceptual' or 'hsv', got {mode!r}")
 
+    K = images.shape[0]
     if normalize == "global":
         norm = np.full(K, max(float(images.max()), 1e-12))
     else:
         norm = np.maximum(images.reshape(K, -1).max(axis=1), 1e-12)
     scaled = (images / norm[:, None, None]) ** gamma
-    rgb = np.einsum("krc,kj->rcj", scaled, colors)
+
+    if mode == "perceptual":
+        # the same angles as the hues of the HSV mode, wrapped to (-pi, pi]
+        angles = np.angle(np.exp(2j * np.pi * np.arange(K) / K))
+        rgb = sum(
+            array_to_rgba(scaled[k], np.full(scaled[k].shape, angles[k]))[..., :3]
+            for k in range(K)
+        )
+    else:
+        if mode == "hsv":
+            hues = np.linspace(0, 1, K, endpoint=False)
+            colors = hsv_to_rgb(np.stack([hues, np.ones(K), np.ones(K)], axis=1))
+        colors = np.asarray(colors, dtype=float)
+        rgb = np.einsum("krc,kj->rcj", scaled, colors)
     return np.clip(rgb, 0, 1)
-
-
-def color_wheel(n: int = 256, saturation: float = 1.0) -> np.ndarray:
-    """Hue wheel for labeling composite images.
-
-    Parameters
-    ----------
-    n : int, default=256
-        Size of the output image in pixels.
-    saturation : float, default=1.0
-        Saturation of the hues, from 0 (gray) to 1 (full color).
-
-    Returns
-    -------
-    np.ndarray
-        (n, n, 4) RGBA image in [0, 1], transparent outside the wheel.
-    """
-    y, x = np.mgrid[-1 : 1 : n * 1j, -1 : 1 : n * 1j]
-    r = np.hypot(x, y)
-    hue = (np.arctan2(y, x) / (2 * np.pi)) % 1.0
-    hsv = np.stack([hue, np.full_like(hue, saturation), np.clip(r, 0, 1)], axis=-1)
-    rgba = np.concatenate([hsv_to_rgb(hsv), (r <= 1.0)[..., None].astype(float)], axis=-1)
-    return rgba
 
 
 def plot_cluster_scatter(

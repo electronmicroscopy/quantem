@@ -5,9 +5,12 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from quantem.core.visualization.visualization_utils import add_scalebar_to_ax
+from quantem.core.utils.rotations import quat_to_matrix
+from quantem.core.visualization.visualization_utils import (
+    _resolve_scalebar,
+    add_scalebar_to_ax,
+)
 from quantem.diffraction.crystal import Crystal
-from quantem.diffraction.rotations import quat_to_matrix
 
 # one color per candidate phase, used consistently across every plot; index
 # with phase_color_cycle() so more crystals than colors cycle through them
@@ -112,8 +115,9 @@ def _bary_to_rgb(
 
 def _parse_direction(direction) -> torch.Tensor:
     """Lab direction for IPF coloring: 'z' (beam), 'r' (scan row), 'c' (scan
-    col), an in-plane angle in degrees (measured from the column axis toward
-    the row axis), or an explicit [row, col] / [row, col, z] vector."""
+    col), an in-plane angle in degrees (measured from the row axis toward the
+    column axis, so 0 is 'r' and 90 is 'c'), or an explicit [row, col] /
+    [row, col, z] vector."""
     if isinstance(direction, str):
         return {
             "z": torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64),
@@ -125,7 +129,7 @@ def _parse_direction(direction) -> torch.Tensor:
         }[direction]
     if isinstance(direction, (int, float)):
         th = np.deg2rad(float(direction))
-        return torch.tensor([np.sin(th), np.cos(th), 0.0], dtype=torch.float64)
+        return torch.tensor([np.cos(th), np.sin(th), 0.0], dtype=torch.float64)
     v = torch.as_tensor(direction, dtype=torch.float64).reshape(-1)
     if v.numel() == 2:
         v = torch.cat([v, torch.zeros(1, dtype=torch.float64)])
@@ -178,9 +182,9 @@ def ipf_color(
         Lab direction whose crystal-frame coordinates are colored: "z" is
         the beam direction (zone-axis map), "r" the scan row axis and "c"
         the scan column axis ("x" and "y" are accepted as aliases of "r"
-        and "c"). A number is an in-plane angle in degrees from the column
-        axis toward the row axis; a 2 or 3 element vector is an explicit
-        (row, col[, z]) direction.
+        and "c"). A number is an in-plane angle in degrees from the row
+        axis toward the column axis (0 is "r", 90 is "c"); a 2 or 3 element
+        vector is an explicit (row, col[, z]) direction.
     saturation_power : float, default=0.5
         Width of the white centre; see :func:`_bary_to_rgb`.
     chroma : float, default=1.0
@@ -226,7 +230,7 @@ def fold_in_plane(quats: torch.Tensor, crystal: Crystal, strict: bool = False) -
     returned unchanged, unless `strict`, which folds by the projected order
     everywhere.
     """
-    from quantem.diffraction.rotations import (
+    from quantem.core.utils.rotations import (
         qmult,
         qnormalize,
         quat_from_axis_angle,
@@ -253,19 +257,19 @@ def fold_in_plane(quats: torch.Tensor, crystal: Crystal, strict: bool = False) -
     if bool((n_proj <= 1).all()):
         return q
     a_lab = R[:, :, 0]
-    ang = torch.rad2deg(torch.atan2(a_lab[:, 0], a_lab[:, 1]))
+    # in-plane angle from the row axis toward the column axis, the sense of
+    # a right-handed rotation about the beam, so rotating by -delta removes it
+    ang = torch.rad2deg(torch.atan2(a_lab[:, 1], a_lab[:, 0]))
     sector = 360.0 / n_proj
     delta = ang - (ang % sector)
-    # the in-plane angle is measured from the column axis toward the row
-    # axis, which runs opposite to a right-handed rotation about the beam
     beam = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64)
-    dq = quat_from_axis_angle(beam, torch.deg2rad(delta))
+    dq = quat_from_axis_angle(beam, torch.deg2rad(-delta))
     return qnormalize(qmult(dq, flat)).reshape(*shape, 4)
 
 
 def _crystal_rotation_order(axes: torch.Tensor, crystal: Crystal) -> torch.Tensor:
     """Order of the crystal's own rotation axis along each direction, (N,)."""
-    from quantem.diffraction.rotations import quat_to_matrix
+    from quantem.core.utils.rotations import quat_to_matrix
 
     Rs = quat_to_matrix(crystal.sym_quats)  # (S, 3, 3)
     u = axes / torch.linalg.norm(axes, dim=1, keepdim=True).clamp_min(1e-12)
@@ -361,12 +365,46 @@ def wedge_legend(
     ax.axis("off")
 
 
+def _draw_map_scalebar(ax, scalebar, shape) -> None:
+    """Draw a scale bar on a scan map from any form `scalebar` may take.
+
+    Accepts None/False (no bar), True, a dict of :class:`ScalebarConfig`
+    fields, a ScalebarConfig or a ``ShowParams.Scalebar``. Every field is
+    honored. With no width_px set, the bar is 1/40 of the map height thick,
+    since a one-pixel bar is invisible on a scan; any width_px given,
+    including 1, is used as it is.
+    """
+    cfg = _resolve_scalebar(scalebar)
+    if cfg is None:
+        return
+    width_px = shape[0] / 40 if cfg.width_px is None else cfg.width_px
+    add_scalebar_to_ax(
+        ax,
+        array_size=shape[1],
+        sampling=cfg.sampling,
+        length_units=cfg.length,
+        units=cfg.units,
+        width_px=width_px,
+        pad_px=cfg.pad_px,
+        color=cfg.color,
+        loc=cfg.loc,
+        fontsize=cfg.fontsize,
+        bold=cfg.bold,
+        box=cfg.box,
+        box_color=cfg.box_color,
+        box_alpha=cfg.box_alpha,
+        outline_color=cfg.outline_color,
+        outline_width=cfg.outline_width,
+        display_units=cfg.display_units,
+    )
+
+
 def plot_orientation_map(
     om,
     direction: str = "z",
     match: int = 0,
     mask: np.ndarray | None = None,
-    scalebar: dict | None = None,
+    scalebar=None,
     figax=None,
     legend: bool = True,
     axsize: tuple[float, float] = (9.0, 4.5),
@@ -386,8 +424,8 @@ def plot_orientation_map(
     direction : {"z", "r", "c"} | float | array-like, default="z"
         Lab direction to color: "z" the beam (zone axis), "r" the scan row
         axis, "c" the scan column axis ("x" and "y" are aliases of "r" and
-        "c"), a number for an in-plane angle in degrees, or an explicit
-        vector; see :func:`ipf_color`.
+        "c"), a number for an in-plane angle in degrees from the row axis
+        toward the column axis, or an explicit vector; see :func:`ipf_color`.
     match : int, default=0
         Which match index to plot.
     mask : np.ndarray | None
@@ -427,8 +465,9 @@ def plot_orientation_map(
         Colorfulness relative to the corner colors: 1 keeps them exact, lower
         washes the map toward white.
         The legend is drawn with the same values.
-    scalebar : dict | None
-        Real-space scale bar, e.g. {"sampling": 30, "units": "A"}.
+    scalebar : bool | dict | ScalebarConfig | None
+        Real-space scale bar: True, a ScalebarConfig, or a dict of its
+        fields, e.g. {"sampling": 30, "units": "A", "loc": "lower left"}.
     crop : (r0, r1, c0, c1) | None
         Show only this window of the map (rows r0:r1, columns c0:c1).
     title : str | None
@@ -498,21 +537,12 @@ def plot_orientation_map(
             label = {"x": "r", "y": "c"}.get(direction, direction)
             ax.set_title(f"{om.crystal.name}  in-plane orientation  {label} {arrow}")
         elif isinstance(direction, (int, float)):
-            ax.set_title(f"{om.crystal.name}  in-plane orientation  ({direction:g}\u00b0)")
+            ax.set_title(
+                f"{om.crystal.name}  in-plane orientation  {direction:g}\u00b0 from r toward c"
+            )
         else:
             ax.set_title(f"{om.crystal.name}  in-plane orientation")
-    if scalebar is not None:
-        add_scalebar_to_ax(
-            ax,
-            array_size=rgb.shape[1],
-            sampling=scalebar.get("sampling", 1.0),
-            length_units=scalebar.get("length", None),
-            units=scalebar.get("units", "pixels"),
-            width_px=rgb.shape[0] / 40,
-            pad_px=rgb.shape[0] / 80,
-            color=scalebar.get("color", "white"),
-            loc="lower right",
-        )
+    _draw_map_scalebar(ax, scalebar, rgb.shape)
     if legend and ax_leg is not None:
         wedge_legend(
             om.crystal,
@@ -855,7 +885,7 @@ def plot_cluster_map(
     om,
     clusters: dict,
     colors: np.ndarray | None = None,
-    scalebar: dict | None = None,
+    scalebar=None,
     figax=None,
 ):
     """Map of orientation clusters (variants), one color per cluster.
@@ -870,8 +900,9 @@ def plot_cluster_map(
         Output of :meth:`OrientationMap.cluster_orientations`.
     colors : sequence | None
         One color per cluster, cycled; defaults to `CLUSTER_COLORS`.
-    scalebar : dict | None
-        Real-space scale bar, e.g. {"sampling": 30, "units": "A"}.
+    scalebar : bool | dict | ScalebarConfig | None
+        Real-space scale bar: True, a ScalebarConfig, or a dict of its
+        fields, e.g. {"sampling": 30, "units": "A", "loc": "lower left"}.
     figax : (fig, ax) | None
         Existing axes to draw into.
 
@@ -910,18 +941,7 @@ def plot_cluster_map(
         for k in range(K)
     ]
     ax.legend(handles=handles, loc="center left", bbox_to_anchor=(1.01, 0.5), fontsize=8)
-    if scalebar is not None:
-        add_scalebar_to_ax(
-            ax,
-            array_size=rgb.shape[1],
-            sampling=scalebar.get("sampling", 1.0),
-            length_units=scalebar.get("length", None),
-            units=scalebar.get("units", "pixels"),
-            width_px=rgb.shape[0] / 40,
-            pad_px=rgb.shape[0] / 80,
-            color=scalebar.get("color", "white"),
-            loc="lower right",
-        )
+    _draw_map_scalebar(ax, scalebar, rgb.shape)
     return fig, ax
 
 
@@ -1014,6 +1034,30 @@ def _pole_scatter_xy(quats: torch.Tensor, crystal: Crystal, pole) -> np.ndarray:
     return np.stack((x, y), axis=1)
 
 
+def _scan_axes_glyph(ax) -> None:
+    """Scan-axes arrows in the top-left corner of a pole figure.
+
+    Pole figures are drawn in the scan (image) frame, column axis rightward
+    and row axis downward, so a pole at in-plane angle t from the row axis
+    toward the column axis sits where an orientation map shows that
+    direction.
+    """
+    gx, gy = -1.06, -1.06
+    for dx, dy, lbl, ha, va in (
+        (0.22, 0.0, "c", "left", "center"),
+        (0.0, 0.22, "r", "center", "top"),
+    ):
+        ax.annotate(
+            "",
+            xy=(gx + dx, gy + dy),
+            xytext=(gx, gy),
+            arrowprops=dict(arrowstyle="-|>", color="0.3", lw=1.2),
+            annotation_clip=False,
+        )
+        ax.text(gx + dx * 1.25, gy + dy * 1.25, lbl, fontsize=9, ha=ha, va=va, color="0.3")
+    ax.text(gx - 0.03, gy - 0.06, "scan axes", fontsize=7, ha="left", va="bottom", color="0.45")
+
+
 def plot_cluster_pole_figure(
     om,
     clusters: dict,
@@ -1074,9 +1118,10 @@ def plot_cluster_pole_figure(
     K = clusters["mean_quats"].shape[0]
     for k in range(K):
         xy = _pole_scatter_xy(clusters["mean_quats"][k], om.crystal, pole)
+        # image frame, as plot_pole_figure: horizontal = col, vertical = row
         ax.scatter(
-            xy[:, 0],
             xy[:, 1],
+            xy[:, 0],
             s=60,
             marker="h",
             color=colors[k % len(colors)],
@@ -1087,8 +1132,8 @@ def plot_cluster_pole_figure(
     if overlay is not None:
         xy = _pole_scatter_xy(overlay["quats"], overlay["crystal"], overlay["pole"])
         ax.scatter(
-            xy[:, 0],
             xy[:, 1],
+            xy[:, 0],
             s=70,
             marker="D",
             facecolors="none",
@@ -1096,11 +1141,13 @@ def plot_cluster_pole_figure(
             lw=1.0,
             label=overlay.get("label", "overlay"),
         )
+    _scan_axes_glyph(ax)
     ax.set_xlim(-1.15, 1.15)
-    ax.set_ylim(-1.15, 1.15)
+    ax.set_ylim(1.2, -1.2)
     ax.set_aspect("equal")
     ax.set_xticks([])
     ax.set_yticks([])
+    ax.set_frame_on(False)
     ax.legend(loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=8)
     ax.set_title(f"{om.crystal.name} cluster pole figure")
     return fig, ax
@@ -1268,38 +1315,7 @@ def plot_pole_figure(
         for az in range(0, 180, 30):
             ca, sa = np.cos(np.deg2rad(az)), np.sin(np.deg2rad(az))
             ax.plot([-ca, ca], [-sa, sa], color="0.85", lw=0.4)
-        # compact scan-axes glyph, top-left corner: the pole figure is in
-        # the scan (image) frame -- c rightward, r downward
-        gx, gy = -1.06, -1.06
-        for dx, dy, lbl, ha, va in (
-            (0.22, 0.0, "c", "left", "center"),
-            (0.0, 0.22, "r", "center", "top"),
-        ):
-            ax.annotate(
-                "",
-                xy=(gx + dx, gy + dy),
-                xytext=(gx, gy),
-                arrowprops=dict(arrowstyle="-|>", color="0.3", lw=1.2),
-                annotation_clip=False,
-            )
-            ax.text(
-                gx + dx * 1.25,
-                gy + dy * 1.25,
-                lbl,
-                fontsize=9,
-                ha=ha,
-                va=va,
-                color="0.3",
-            )
-        ax.text(
-            gx - 0.03,
-            gy - 0.06,
-            "scan axes",
-            fontsize=7,
-            ha="left",
-            va="bottom",
-            color="0.45",
-        )
+        _scan_axes_glyph(ax)
     if overlay is not None:
         if "om" in overlay:
             # raw-histogram contour of another map's pole family
