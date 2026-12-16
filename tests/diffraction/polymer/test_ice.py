@@ -14,6 +14,7 @@ from quantem.diffraction.polymer.visualization import (
 )
 
 FIELDS = ["q", "theta", "intensity"]
+Q_ICE = IceFlaggerParams().q_target_invA
 
 
 def _peaks(cells):
@@ -26,7 +27,7 @@ def _peaks(cells):
 
 def _lattice(phi, jitter=np.zeros(6)):
     """Six ice peaks at phi + 60 k + jitter[k] degrees."""
-    return [[1.61, phi + 60 * k + j, 1.0] for k, j in enumerate(jitter)]
+    return [[Q_ICE, phi + 60 * k + j, 1.0] for k, j in enumerate(jitter)]
 
 
 def _flags(result):
@@ -38,7 +39,7 @@ def test_detect_ice_flags_six_fold_sets_and_filter_removes_them():
 
     def polymer(angle):
         # A split arc and its Friedel partner: one folded arm, never six-fold.
-        return [[1.61, angle + d, 0.8] for d in (0, 3, 180, 183)]
+        return [[Q_ICE, angle + d, 0.8] for d in (0, 3, 180, 183)]
 
     def background(low, high):
         return [[0.6, a, i] for a, i in zip(rng.uniform(0, 360, 10), rng.uniform(low, high, 10))]
@@ -52,7 +53,7 @@ def test_detect_ice_flags_six_fold_sets_and_filter_removes_them():
         ice = [] if phi is None else _lattice(phi, split if index < 2 else rng.uniform(-2, 2, 6))
         rest = polymer(rng.uniform(0, 360) if phi is None else phi + 30)
         rest += background(0.0, 0.05) if index == 4 else background(0.1, 0.3)
-        sweep = [[1.61, phi + 120, 0.05]] if index == 2 else []
+        sweep = [[Q_ICE, phi + 120, 0.05]] if index == 2 else []
         cells.append(ice + rest + sweep)
         truth.append([index != 4] * len(ice) + [False] * (len(rest) + len(sweep)))
         weak += [False] * (len(ice) + len(rest)) + [True] * len(sweep)
@@ -78,12 +79,13 @@ def test_detect_ice_flags_six_fold_sets_and_filter_removes_them():
 
 
 def test_measure_peak_widths_and_sharpness_gate():
-    origin, pixel_size, radius = (47.3, 48.6), 0.04, 1.61 / 0.04
+    origin, radius = (47.3, 48.6), 40.25
+    pixel_size = Q_ICE / radius  # the ice ring at q_target
     rows, cols = np.mgrid[:96, :96].astype(float)
     sigma, sigma_arc = 3.0 / 2.3548, np.deg2rad(40.0) / 2.3548  # FWHM 3 px and 40 deg
     angles = np.deg2rad([30.0, 90.0, 270.0])
     unit = np.column_stack([np.sin(angles), np.cos(angles)])
-    params = IceFlaggerParams(sharpness_window_q_invA=0.2)
+    params = IceFlaggerParams(sharpness_window_q_invA=5 * pixel_size)
     for ellipse in (None, ellipse_from_axes(1.05, 0.95, 25.0)):
         to_circle = np.eye(2) if ellipse is None else _ellipse_matrix(ellipse)
         d = np.stack([rows - origin[0], cols - origin[1]], -1) @ to_circle.T
@@ -101,13 +103,13 @@ def test_measure_peak_widths_and_sharpness_gate():
         width_q, width_theta = measure_peak_widths(
             dp, peaks_rc, origin, pixel_size, params, ellipse=ellipse
         )
-        assert width_q == pytest.approx([0.12] * 3, abs=0.015), ellipse
+        assert width_q == pytest.approx([3 * pixel_size] * 3, abs=0.375 * pixel_size), ellipse
         expected_theta = [np.rad2deg(3.0 / radius), 40.0, 40.0]
         assert np.rad2deg(width_theta) == pytest.approx(expected_theta, rel=0.2), ellipse
 
     width_q, width_theta = width_q[:2], width_theta[:2]
     angles = angles[:2]
-    cell = np.column_stack([[1.61, 1.61], angles, [1.0, 1.0], width_q, width_theta])
+    cell = np.column_stack([[Q_ICE, Q_ICE], angles, [1.0, 1.0], width_q, width_theta])
     peaks = Vector.from_data([[cell]], fields=FIELDS + ["width_q", "width_theta"])
     for ceiling, expected in ((None, [True, True]), (15.0, [True, False])):
         p = IceFlaggerParams(intensity_cutoff=0.5, min_matches=1, max_width_theta_deg=ceiling)
@@ -136,7 +138,7 @@ def test_multiple_crystallites_are_peeled():
 
 def test_require_friedel_pair_rejects_close_peaks():
     # Arms at 20 and 80 degrees hold opposed pairs; the arm at 140 holds two peaks 3 degrees apart.
-    peaks = _peaks([[[[1.61, a, 1.0] for a in (20, 200, 80, 260, 140, 143)]]])
+    peaks = _peaks([[[[Q_ICE, a, 1.0] for a in (20, 200, 80, 260, 140, 143)]]])
     for pair, expected in ((False, [True] * 6), (True, [True] * 4 + [False] * 2)):
         p = IceFlaggerParams(intensity_cutoff=0.5, min_peaks_per_arm=2, require_friedel_pair=pair)
         assert _flags(detect_ice(peaks, p)).tolist() == expected, pair
@@ -144,8 +146,8 @@ def test_require_friedel_pair_rejects_close_peaks():
 
 def test_ice_figures(tmp_path):
     # rows of [q, theta_deg, intensity, width_q, width_theta_deg]
-    lattice = [[1.61, 10 + 60 * k, 1.0, 0.01, 3.0] for k in range(6)]
-    arc = [[1.61, a, 0.8, 0.01, 30.0] for a in (40, 220)]
+    lattice = [[Q_ICE, 10 + 60 * k, 1.0, 0.01, 3.0] for k in range(6)]
+    arc = [[Q_ICE, a, 0.8, 0.01, 30.0] for a in (40, 220)]
     other = [[0.6, 15.0, 0.2, np.nan, np.nan]]
     cells = [[lattice + other, arc + other], [[], []]]
     cells = [[np.array(c, dtype=np.float64).reshape(-1, 5) for c in row] for row in cells]

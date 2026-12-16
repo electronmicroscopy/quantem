@@ -139,7 +139,7 @@ def test_detect_ice_measures_widths_on_the_patterns():
     from quantem.diffraction.polymer.ice import IceFlaggerParams
 
     detector, radius = (96, 96), 30.0
-    pixel_size = 1.61 / radius  # the ice ring at q_target
+    pixel_size = IceFlaggerParams().q_target_invA / radius  # the ice ring at q_target
     rows, cols = np.mgrid[: detector[0], : detector[1]].astype(float)
     rho, phi = np.hypot(rows - 48, cols - 48), np.arctan2(rows - 48, cols - 48)
     arms = np.deg2rad(10 + 60 * np.arange(6))

@@ -1,8 +1,9 @@
 """Flag crystalline-ice reflections among peaks detected in polymer 4D-STEM diffraction.
 
-Ice contaminating a polymer scan gives six-fold sets of sharp reflections. Its
-strongest ring (d ~ 3.66 A, q ~ 0.273 A^-1) overlaps the pi-pi stacking peak, so q alone cannot
-separate them, and ``detect_ice`` tests each peak against four gates in turn:
+Ice contaminating a polymer scan gives six-fold sets of sharp reflections: the ice Ih
+{100} reflections (d ~ 3.91 A, q = 1/d ~ 0.256 A^-1) seen down the c axis. They overlap
+the pi-pi stacking peak, so q alone cannot separate them, and ``detect_ice`` tests each
+peak against four gates in turn:
 
 1. q window: within ``dq_invA`` of ``q_target_invA``.
 2. Sharpness (optional): the ``width_q`` and ``width_theta`` fields, measured with
@@ -39,7 +40,7 @@ class IceFlaggerParams:
     Parameters
     ----------
     q_target_invA, dq_invA : float
-        Centre and half-width of the q window, in 1/Angstrom.
+        Center and half-width of the q window, in 1/Angstrom with q = 1/d.
     dtheta_deg : float
         Angular tolerance for a peak to sit on a six-fold arm.
     min_matches : int
@@ -80,7 +81,7 @@ class IceFlaggerParams:
         measuring it, which doubles the signal of a centrosymmetric pattern.
     """
 
-    q_target_invA: float = 1.61
+    q_target_invA: float = 0.256  # ice Ih {100}: d = 3.91 A
     dq_invA: float = 0.05
     dtheta_deg: float = 6.0
     min_matches: int = 2
