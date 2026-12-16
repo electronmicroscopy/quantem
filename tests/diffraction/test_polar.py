@@ -384,6 +384,22 @@ class TestBackgroundFitting:
             rel = np.abs(bg_batched[i] - bg_single) / np.clip(np.abs(bg_single), 1e-6, None)
             assert rel.max() < 1e-3, f"batched vs per-curve bg mismatch (row {i}): {rel.max():.4g}"
 
+    def test_fit_bg_shape_fits_height_and_constant(self, synthetic_dataset2d):
+        """bg_model="shape" keeps the given shape and fits only its height and a constant."""
+        pdf = PairDistributionFunction.from_data(synthetic_dataset2d, find_origin=False)
+        k = np.asarray(pdf.qq)
+        shape = (1 + k**2 / 0.2**2) ** -1.5
+        Ik = (3.0 * shape + 0.7).astype(np.float32)
+        bg, f = pdf.fit_bg(
+            Ik, kmin=0.1, bg_model="shape", bg_shape=torch.as_tensor(shape), bg_weight="k"
+        )
+        assert np.allclose(bg.cpu().numpy(), Ik, rtol=1e-5)
+        assert np.allclose(f.cpu().numpy(), 3.0 * shape, rtol=1e-5)
+        with pytest.raises(ValueError, match="needs bg_shape"):
+            pdf.fit_bg(Ik, bg_model="shape")
+        with pytest.raises(ValueError, match="one value per k bin"):
+            pdf.fit_bg(Ik, bg_model="shape", bg_shape=shape[:-1])
+
 
 # ============================================================================
 # Test PDF Calculation
@@ -435,6 +451,42 @@ class TestPDFCalculation:
                 k_min_fit=0.1, k_max_fit=2.0, mask_realspace=mask, returnval=True
             )
             assert np.allclose(G_map[row, col], G, rtol=1e-4, atol=1e-4 * np.abs(G).max())
+
+    def test_calculate_Gr_map_shape_model_mixes_linearly(self, synthetic_diffraction_pattern):
+        """With one background shape and bg_weight="k", the G(r) of a mixed pattern is a
+        weighted sum of its parts' G(r), although the parts fall off differently with k."""
+        pattern_a = synthetic_diffraction_pattern
+        ny, nx = pattern_a.shape
+        y, x = np.ogrid[:ny, :nx]
+        r = np.sqrt((y - (ny - 1) / 2.0) ** 2 + (x - (nx - 1) / 2.0) ** 2)
+        # a second pattern: a smooth falloff that drops faster with k, a constant and one ring
+        pattern_b = 600 * (1 + r**2 / 8**2) ** -2.0 + 5
+        pattern_b += 40 * np.exp(-((r - 25) ** 2) / (2 * 3**2))
+        mix = 0.6 * pattern_a + 0.4 * pattern_b
+        dataset = Dataset4dstem.from_array(
+            array=np.stack([pattern_a, pattern_b, mix])[None].astype(np.float32),
+            name="test_mix",
+            origin=(0, 0, 0, 0),
+            sampling=(1.0, 1.0, 0.015, 0.015),
+            units=["nm", "nm", "1/Angstrom", "1/Angstrom"],
+            signal_units="counts",
+        )
+        pdf = PairDistributionFunction.from_data(dataset, find_origin=False)
+        # the shape: f(k) of the default fit to the mean I(k)
+        _, shape = pdf.fit_bg(pdf.calculate_radial_mean(returnval=True), kmin=0.1, kmax=2.0)
+        _, G = pdf.calculate_Gr_map(
+            k_min_fit=0.1,
+            k_max_fit=2.0,
+            bg_model="shape",
+            bg_shape=shape,
+            bg_weight="k",
+            returnval=True,
+        )
+        G_a, G_b, G_mix = G[0]
+        d = G_a - G_b
+        w = np.dot(G_mix - G_b, d) / np.dot(d, d)  # least-squares weight of G_a
+        assert 0 < w < 1
+        assert np.allclose(G_mix, w * G_a + (1 - w) * G_b, atol=1e-5 * np.abs(G_mix).max())
 
     def test_calculate_gr_requires_Gr(self, synthetic_dataset2d):
         """Test that calculate_gr raises if calculate_Gr has not been run."""

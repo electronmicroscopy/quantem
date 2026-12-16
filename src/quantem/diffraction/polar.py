@@ -449,6 +449,7 @@ class PairDistributionFunction(AutoSerialize):
         bg_model: str = "power",
         num_power_laws: int = 1,
         fk: NDArray | None = None,
+        bg_shape: NDArray | torch.Tensor | None = None,
         bg_weight: str = "k/I",
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
@@ -462,8 +463,8 @@ class PairDistributionFunction(AutoSerialize):
         decreases monotonically. B(k) is later subtracted from I(k) to isolate
         the diffuse signal, and f(k) is used as the denominator in the
         structure factor S(k) = 1 + [I(k) − B(k)] / f(k). A second power law,
-        the py4DSTEM Gaussian model, or tabulated scattering factors can be
-        chosen with bg_model (see :meth:`fit_bg_batched`).
+        the py4DSTEM Gaussian model, tabulated scattering factors or a fixed
+        shape can be chosen with bg_model (see :meth:`fit_bg_batched`).
 
         The parameters are fit by weighted least squares over k in [kmin, kmax].
         By default each residual is weighted by k / I(k), the error in F(k), times
@@ -480,7 +481,7 @@ class PairDistributionFunction(AutoSerialize):
             Restrict the fit to k in [kmin, kmax]. The returned B(k) is
             still evaluated over the full k axis. If None, the full k
             range is used.
-        bg_model, num_power_laws, fk, bg_weight
+        bg_model, num_power_laws, fk, bg_shape, bg_weight
             Background model and fit weighting, see :meth:`fit_bg_batched`.
 
         Returns
@@ -500,6 +501,7 @@ class PairDistributionFunction(AutoSerialize):
             bg_model=bg_model,
             num_power_laws=num_power_laws,
             fk=fk,
+            bg_shape=bg_shape,
             bg_weight=bg_weight,
         )
         self.bg, self.f = bg_stack[0], f_stack[0]
@@ -513,14 +515,15 @@ class PairDistributionFunction(AutoSerialize):
         bg_model: str = "power",
         num_power_laws: int = 1,
         fk: NDArray | None = None,
+        bg_shape: NDArray | torch.Tensor | None = None,
         bg_weight: str = "k/I",
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Fit B(k) for a stack of N radial curves at once.
 
         The fit minimises ``sum_k [w(k) * (B(k) - I(k))]^2`` over k in
         [kmin, kmax], by batched Levenberg-Marquardt on the log of the
-        (positive) parameters, or by linear least squares for "known". All N
-        curves are fit together.
+        (positive) parameters, or by linear least squares for "known" and
+        "shape". All N curves are fit together.
 
         Parameters
         ----------
@@ -537,6 +540,14 @@ class PairDistributionFunction(AutoSerialize):
             "known": B(k) = N fk(k)^2 + c, the standard normalization by the
             composition-averaged scattering factor, for a known composition.
             Only N >= 0 and c >= 0 are fit.
+            "shape": B(k) = N bg_shape(k) + c, a fixed shape, e.g. f(k) fitted to
+            the mean I(k) of a region. Only the height N >= 0 and the constant
+            c >= 0 are fit; how fast B(k) falls off with k is set by bg_shape.
+            With bg_weight="k" the fit is linear in I(k) while c > 0, so for
+            curves fit with the same shape the background of a mixed pattern is
+            the same mix of its parts' backgrounds, and its G(r) is a weighted
+            sum of theirs. Its main use is removing a support membrane from a
+            G(r) map; see :meth:`calculate_Gr_map`.
             "gaussian": B(k) = c + i0 exp(-k^2 / 2 s0^2) + i1 exp(-k^4 / 2 s1^4),
             the py4DSTEM model, which falls off too fast to follow the atomic
             scattering factors at high k.
@@ -544,6 +555,9 @@ class PairDistributionFunction(AutoSerialize):
             Mean atomic scattering factor <f(k)> on the k axis of the polar
             data, or a function of k (1/A), required for bg_model="known".
             For several elements pass sqrt(<f^2>).
+        bg_shape
+            Background shape (Nk,) on the k axis of the polar data, required for
+            bg_model="shape", e.g. the f returned by :meth:`fit_bg`.
         bg_weight
             Residual weight w(k), always times a sin² taper that rises from 0 at
             kmin to 1 at kmin + 0.25 1/A to suppress the central-beam tail.
@@ -578,22 +592,38 @@ class PairDistributionFunction(AutoSerialize):
             raise ValueError(f"bg_weight must be 'k/I', 'k' or 'py4dstem', got {bg_weight!r}")
         weights = weights / weights.amax(dim=1, keepdim=True)  # (N, Nf), one row per curve
 
-        if bg_model == "known":
-            if fk is None:
-                raise ValueError("bg_model='known' needs fk, the scattering factor on the k axis")
-            fk = fk(np.asarray(self.qq, dtype=float)) if callable(fk) else fk
-            f2 = torch.as_tensor(np.asarray(fk), dtype=torch.float64, device=self.device) ** 2
-            basis = torch.stack([f2[fit_mask], torch.ones_like(k_fit)], dim=1)  # (Nf, 2)
+        if bg_model in ("known", "shape"):
+            # a fixed shape, fk^2 or bg_shape: only its height and the constant are fit
+            if bg_model == "known":
+                if fk is None:
+                    raise ValueError(
+                        "bg_model='known' needs fk, the scattering factor on the k axis"
+                    )
+                fk = fk(np.asarray(self.qq, dtype=float)) if callable(fk) else fk
+                fk = torch.as_tensor(np.asarray(fk), dtype=torch.float64, device=self.device)
+                shape = fk**2
+            else:
+                if bg_shape is None:
+                    raise ValueError(
+                        "bg_model='shape' needs bg_shape, the background shape on the k axis"
+                    )
+                shape = torch.as_tensor(bg_shape, dtype=torch.float64, device=self.device)
+                if shape.shape != k.shape:
+                    raise ValueError(
+                        f"bg_shape needs one value per k bin, shape {tuple(k.shape)}, "
+                        f"got {tuple(shape.shape)}"
+                    )
+            basis = torch.stack([shape[fit_mask], torch.ones_like(k_fit)], dim=1)  # (Nf, 2)
             coef = torch.linalg.lstsq(
                 basis[None] * weights[:, :, None], (Ik_fit * weights)[:, :, None]
             ).solution[:, :, 0]  # (N, 2)
             c = coef[:, 1].clamp(min=0.0)
             # refit the scale alone where the constant was clamped to zero
-            w2f = weights**2 * f2[fit_mask]
+            w2f = weights**2 * shape[fit_mask]
             scale = torch.where(
-                coef[:, 1] < 0, (Ik_fit * w2f).sum(1) / (w2f * f2[fit_mask]).sum(1), coef[:, 0]
+                coef[:, 1] < 0, (Ik_fit * w2f).sum(1) / (w2f * shape[fit_mask]).sum(1), coef[:, 0]
             ).clamp(min=1e-30)
-            f = scale[:, None] * f2[None, :]
+            f = scale[:, None] * shape[None, :]
             return (f + c[:, None]).to(dtype=torch.float32), f.to(dtype=torch.float32)
 
         c0 = Ik_fit.amin(dim=1).clamp(min=1e-10)
@@ -626,7 +656,9 @@ class PairDistributionFunction(AutoSerialize):
                 return c + i0 * E0 + i1 * E1
 
         else:
-            raise ValueError(f"bg_model must be 'power', 'known' or 'gaussian', got {bg_model!r}")
+            raise ValueError(
+                f"bg_model must be 'power', 'known', 'shape' or 'gaussian', got {bg_model!r}"
+            )
 
         theta = _levenberg_marquardt(
             lambda th, I_row, w_row: (model(th, k_fit) - I_row) * w_row,
@@ -658,6 +690,7 @@ class PairDistributionFunction(AutoSerialize):
         bg_model: str = "power",
         num_power_laws: int = 1,
         fk: NDArray | None = None,
+        bg_shape: NDArray | torch.Tensor | None = None,
         bg_weight: str = "k/I",
     ) -> list[NDArray] | None:
         """
@@ -719,10 +752,11 @@ class PairDistributionFunction(AutoSerialize):
             :meth:`damp_origin_oscillations`.
         returnval : bool, optional
             If True, return ``[r, G(r)]`` as numpy arrays.
-        bg_model, num_power_laws, fk, bg_weight : optional
+        bg_model, num_power_laws, fk, bg_shape, bg_weight : optional
             Background model: "power" with 1 (default) or 2 power laws,
-            "gaussian", or "known" with the scattering factor fk; see
-            :meth:`fit_bg_batched`. bg_weight sets the fit weighting.
+            "gaussian", "known" with the scattering factor fk, or "shape" with a
+            fixed shape bg_shape; see :meth:`fit_bg_batched`. bg_weight sets the
+            fit weighting.
 
         Returns
         -------
@@ -778,6 +812,7 @@ class PairDistributionFunction(AutoSerialize):
             bg_model=bg_model,
             num_power_laws=num_power_laws,
             fk=fk,
+            bg_shape=bg_shape,
             bg_weight=bg_weight,
         )
         # prevent division by near-zero values which cause NaNs at high k
@@ -850,6 +885,7 @@ class PairDistributionFunction(AutoSerialize):
         bg_model: str = "power",
         num_power_laws: int = 1,
         fk: NDArray | None = None,
+        bg_shape: NDArray | torch.Tensor | None = None,
         bg_weight: str = "k/I",
     ) -> list[NDArray] | None:
         """
@@ -867,6 +903,19 @@ class PairDistributionFunction(AutoSerialize):
         scattering there, from which ``PDFUnmixing.fit_membrane`` sets a support
         membrane's weight.
 
+        By default each position gets its own background fit. The fit to a mixed
+        pattern is then not the same mix of the fits to its parts, so its G(r) is not
+        exactly a weighted sum of theirs. This matters mainly for removing a support
+        membrane (``PDFUnmixing.fit_membrane``): the scattering of a membrane of light
+        atoms, such as carbon, falls off with k much faster than that of a sample of
+        heavier atoms. For that, fit one background to the mean I(k) of the
+        sample-rich positions with :meth:`fit_bg` and pass its f(k) as ``bg_shape``,
+        with ``bg_model="shape", bg_weight="k"``: every position then gets that shape
+        with its own height and constant, and the G(r) of mixed patterns add up
+        exactly. Otherwise keep the default. Where the components' scattering falls
+        off alike with k, such as AlOx and TiOx, one shape changes the unmixing little
+        and fits the data slightly worse.
+
         Stored attributes:
         * self.Ik_map, self.bg_map: (scan_row, scan_col, Nk)
         * self.r, self.reduced_pdf_map: (Nr,) and (scan_row, scan_col, Nr)
@@ -880,7 +929,7 @@ class PairDistributionFunction(AutoSerialize):
             Number of positions whose backgrounds are fitted together, to limit memory.
         returnval : bool, optional
             If True, return ``[r, G(r) map]`` as numpy arrays.
-        bg_model, num_power_laws, fk, bg_weight : optional
+        bg_model, num_power_laws, fk, bg_shape, bg_weight : optional
             Background model and fit weighting, as in :meth:`calculate_Gr`.
 
         Returns
@@ -915,6 +964,7 @@ class PairDistributionFunction(AutoSerialize):
                 bg_model=bg_model,
                 num_power_laws=num_power_laws,
                 fk=fk,
+                bg_shape=bg_shape,
                 bg_weight=bg_weight,
             )
             for i in range(0, len(Ik), chunk_size)

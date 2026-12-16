@@ -771,6 +771,12 @@ class PDFUnmixing(AutoSerialize):
         The membrane is the one reference and the other component is the sample. Use
         :meth:`calculate_remainders` for the sample's PDF.
 
+        Make the G(r) map with one background shape for the whole scan
+        (``bg_model="shape"`` in ``PairDistributionFunction.calculate_Gr_map``). With a
+        separate background fit at each position, the membrane's and the sample's G(r)
+        do not add up where their scattering factors fall off differently with k, as for
+        carbon and heavy atoms.
+
         Parameters
         ----------
         bare_mask : ndarray or torch.Tensor, optional
