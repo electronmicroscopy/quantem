@@ -573,7 +573,8 @@ def _splat(hist, x, y, t, weight):
 
 def _interp(hist, x, y, t):
     """Trilinear value of ``hist`` at ``(x, y, t)``; x, y clamp and t wraps."""
-    x, y = np.clip(x, 0, hist.shape[0] - 2), np.clip(y, 0, hist.shape[1] - 2)
+    # at the last pixel the 2-wide slice holds one row; broadcasting repeats it with weight 0
+    x, y = np.clip(x, 0, hist.shape[0] - 1), np.clip(y, 0, hist.shape[1] - 1)
     xf, yf, tf = int(x), int(y), int(np.floor(t))
     dx, dy, dt = x - xf, y - yf, t - tf
     t0, t1 = tf % hist.shape[2], (tf + 1) % hist.shape[2]

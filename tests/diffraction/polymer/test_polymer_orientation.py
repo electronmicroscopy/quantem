@@ -5,6 +5,7 @@ import numpy as np
 
 from quantem.core.datastructures import Vector
 from quantem.diffraction.polymer.orientation import (
+    _interp,
     estimate_peak_windows,
     make_flowline_map,
     make_orientation_histogram,
@@ -108,3 +109,9 @@ def test_flowlines_near_zero_and_along_curves():
     image = flow[0].sum(-1)
     drawn = np.rad2deg(phi[image > 0.05 * image.max()])
     assert drawn.min() < 25 and drawn.max() > 85, (drawn.min(), drawn.max())
+
+    # the tracer reads the last row and column at full weight
+    # (the old position clip stopped one pixel short of both edges)
+    ramp = np.broadcast_to(rows[:4, :5, None] + 10 * cols[:4, :5, None], (4, 5, 3))
+    for x, y in ((3.0, 4.0), (2.5, 3.5)):
+        assert np.isclose(_interp(ramp, x, y, 0.0), x + 10 * y), (x, y)
