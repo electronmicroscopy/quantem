@@ -315,29 +315,42 @@ class TestBackgroundFitting:
         # Check that background is positive
         assert (bg >= 0).all()
 
-    def test_fit_bg_recovers_known_background(self, synthetic_4dstem_dataset):
-        """The torch fit recovers a known smooth background under a structure
-        modulation, on a realistic high-dynamic-range I(k) / calibrated axis."""
+    @pytest.mark.parametrize("bg_model", ["power", "gaussian"])
+    def test_fit_bg_recovers_known_background(self, synthetic_4dstem_dataset, bg_model):
+        """Each background model recovers a known smooth background of its own
+        form under a structure modulation, on a realistic high-dynamic-range
+        I(k) / calibrated axis."""
         pdf = PairDistributionFunction.from_data(synthetic_4dstem_dataset, find_origin=False)
         nb = len(np.asarray(pdf.qq))
         pdf.polar.sampling[3] = 2.3 / (nb - 1)  # realistic 1/A q-axis
         k = np.asarray(pdf.qq)
         rng = np.random.RandomState(0)
-        bg_true = (
-            0.5 + 900.0 * np.exp(-(k**2) / (2 * 0.09**2)) + 6.0 * np.exp(-(k**4) / (2 * 0.8**4))
-        )
+        if bg_model == "gaussian":
+            bg_true = (
+                0.5
+                + 900.0 * np.exp(-(k**2) / (2 * 0.09**2))
+                + 6.0 * np.exp(-(k**4) / (2 * 0.8**4))
+            )
+        else:
+            bg_true = 0.5 + 900.0 * (1 + k**2 / 0.15**2) ** -1.8
         # add 35% amplitude ripple to the true bg to simulate scattering
         modulation = 1.0 + 0.35 * np.sin(2 * np.pi * k / 0.42 + 0.5) * np.exp(-k / 1.2)
         Ik = np.clip(bg_true * modulation + np.abs(0.5 * rng.randn(k.size)), 1e-6, None).astype(
             np.float32
         )
         # try fitting to this simulated Ik
-        bg, _ = pdf.fit_bg(Ik.copy())
-        bg = bg.cpu().numpy()
-        assert (bg >= 0).all()
+        weight = "py4dstem" if bg_model == "gaussian" else "k/I"
+        bg, f = pdf.fit_bg(Ik.copy(), bg_model=bg_model, bg_weight=weight)
+        bg, f = bg.cpu().numpy(), f.cpu().numpy()
+        assert (bg >= 0).all() and (f > 0).all()
+        assert (np.diff(f) <= 0).all(), "single scattering f(k) must decrease monotonically"
         # The fit tracks the modulated data, so pointwise error reflects the
         # ~35% structure modulation
         # the recovered shape of the smooth background should still correlate strongly with the truth.
+        # The power model is weighted toward the whole dynamic range (k / I), so
+        # compare it in log space; the Gaussian model keeps the linear comparison.
+        if bg_model == "power":
+            bg, bg_true = np.log(bg), np.log(bg_true)
         corr = float(np.corrcoef(bg, bg_true)[0, 1])
         assert corr > 0.99, f"bg shape far from truth: corr {corr:.4g}"
 
@@ -370,6 +383,22 @@ class TestBackgroundFitting:
             bg_single = bg_single.cpu().numpy()
             rel = np.abs(bg_batched[i] - bg_single) / np.clip(np.abs(bg_single), 1e-6, None)
             assert rel.max() < 1e-3, f"batched vs per-curve bg mismatch (row {i}): {rel.max():.4g}"
+
+    def test_fit_bg_shape_fits_height_and_constant(self, synthetic_dataset2d):
+        """bg_model="shape" keeps the given shape and fits only its height and a constant."""
+        pdf = PairDistributionFunction.from_data(synthetic_dataset2d, find_origin=False)
+        k = np.asarray(pdf.qq)
+        shape = (1 + k**2 / 0.2**2) ** -1.5
+        Ik = (3.0 * shape + 0.7).astype(np.float32)
+        bg, f = pdf.fit_bg(
+            Ik, kmin=0.1, bg_model="shape", bg_shape=torch.as_tensor(shape), bg_weight="k"
+        )
+        assert np.allclose(bg.cpu().numpy(), Ik, rtol=1e-5)
+        assert np.allclose(f.cpu().numpy(), 3.0 * shape, rtol=1e-5)
+        with pytest.raises(ValueError, match="needs bg_shape"):
+            pdf.fit_bg(Ik, bg_model="shape")
+        with pytest.raises(ValueError, match="one value per k bin"):
+            pdf.fit_bg(Ik, bg_model="shape", bg_shape=shape[:-1])
 
 
 # ============================================================================
@@ -408,6 +437,56 @@ class TestPDFCalculation:
             mask_realspace=mask,
         )
         assert pdf.reduced_pdf is not None
+
+    def test_calculate_Gr_map_matches_calculate_Gr_per_position(self, synthetic_4dstem_dataset):
+        """Each position of the G(r) map equals calculate_Gr on that position alone."""
+        pdf = PairDistributionFunction.from_data(synthetic_4dstem_dataset, find_origin=False)
+        # One position per background fit: the batched fit's stopping rule is shared by
+        # its batch, so only then is each fit exactly the one calculate_Gr makes.
+        _, G_map = pdf.calculate_Gr_map(k_min_fit=0.1, k_max_fit=2.0, chunk_size=1, returnval=True)
+        for row, col in [(0, 0), (1, 2), (2, 1)]:
+            mask = np.zeros((3, 3), dtype=bool)
+            mask[row, col] = True
+            _, G = pdf.calculate_Gr(
+                k_min_fit=0.1, k_max_fit=2.0, mask_realspace=mask, returnval=True
+            )
+            assert np.allclose(G_map[row, col], G, rtol=1e-4, atol=1e-4 * np.abs(G).max())
+
+    def test_calculate_Gr_map_shape_model_mixes_linearly(self, synthetic_diffraction_pattern):
+        """With one background shape and bg_weight="k", the G(r) of a mixed pattern is a
+        weighted sum of its parts' G(r), although the parts fall off differently with k."""
+        pattern_a = synthetic_diffraction_pattern
+        ny, nx = pattern_a.shape
+        y, x = np.ogrid[:ny, :nx]
+        r = np.sqrt((y - (ny - 1) / 2.0) ** 2 + (x - (nx - 1) / 2.0) ** 2)
+        # a second pattern: a smooth falloff that drops faster with k, a constant and one ring
+        pattern_b = 600 * (1 + r**2 / 8**2) ** -2.0 + 5
+        pattern_b += 40 * np.exp(-((r - 25) ** 2) / (2 * 3**2))
+        mix = 0.6 * pattern_a + 0.4 * pattern_b
+        dataset = Dataset4dstem.from_array(
+            array=np.stack([pattern_a, pattern_b, mix])[None].astype(np.float32),
+            name="test_mix",
+            origin=(0, 0, 0, 0),
+            sampling=(1.0, 1.0, 0.015, 0.015),
+            units=["nm", "nm", "1/Angstrom", "1/Angstrom"],
+            signal_units="counts",
+        )
+        pdf = PairDistributionFunction.from_data(dataset, find_origin=False)
+        # the shape: f(k) of the default fit to the mean I(k)
+        _, shape = pdf.fit_bg(pdf.calculate_radial_mean(returnval=True), kmin=0.1, kmax=2.0)
+        _, G = pdf.calculate_Gr_map(
+            k_min_fit=0.1,
+            k_max_fit=2.0,
+            bg_model="shape",
+            bg_shape=shape,
+            bg_weight="k",
+            returnval=True,
+        )
+        G_a, G_b, G_mix = G[0]
+        d = G_a - G_b
+        w = np.dot(G_mix - G_b, d) / np.dot(d, d)  # least-squares weight of G_a
+        assert 0 < w < 1
+        assert np.allclose(G_mix, w * G_a + (1 - w) * G_b, atol=1e-5 * np.abs(G_mix).max())
 
     def test_calculate_gr_requires_Gr(self, synthetic_dataset2d):
         """Test that calculate_gr raises if calculate_Gr has not been run."""
@@ -681,7 +760,7 @@ class TestKnownAnswer:
         pdf.Ik = torch.tensor(S - 1, dtype=torch.float32)
         pdf.bg = torch.zeros(len(k))
         pdf.f = torch.ones(len(k))
-        pdf.fit_bg = lambda Ik, kmin=None, kmax=None: (pdf.bg, pdf.f)
+        pdf.fit_bg = lambda Ik, kmin=None, kmax=None, **kwargs: (pdf.bg, pdf.f)
         return pdf, k, S
 
     def test_G_matches_windowed_transform_of_true_S(self):
