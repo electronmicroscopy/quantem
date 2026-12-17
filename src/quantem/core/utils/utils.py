@@ -70,7 +70,7 @@ def to_cpu(arrs: Any) -> np.ndarray | Sequence:
     Similar to to_numpy but also allows lists and handles Datasets, only called in show_2d
     so could likely be replaced with a more specific function.
     """
-    from quantem.core.datastructures import Dataset2d
+    from quantem.core.datastructures import Dataset2d, DatasetRGB
 
     if config.get("has_cupy"):
         if isinstance(arrs, cp.ndarray):
@@ -84,6 +84,8 @@ def to_cpu(arrs: Any) -> np.ndarray | Sequence:
         return [to_cpu(i) for i in arrs]
     elif isinstance(arrs, tuple):
         return tuple([to_cpu(i) for i in arrs])
+    elif isinstance(arrs, DatasetRGB):
+        return arrs  # rendered from its channels by show_2d
     elif isinstance(arrs, Dataset2d):
         return to_cpu(arrs.array)
     else:
