@@ -39,8 +39,14 @@ from quantem.diffractive_imaging.direct_ptycho_utils import (
     build_vbf_stack_from_dataset3d,
     build_vbf_stack_from_dataset4d,
     fit_aberrations_from_shifts,
+    fit_shadow_shift_matrix,
+    fit_thon_ring_scale,
+    origin_shifted_spectrum,
     preferred_float_dtype,
+    quadratic_aberration_form,
+    refine_thon_ring_form,
     regrid_vbf_stack,
+    ronchigram_neighbor_offsets,
     slice_depths,
     wdd_upsilon,
     woa_kernel_terms,
@@ -1408,7 +1414,12 @@ class DirectPtychography(DirectPtychographyBase):
             weakly determined fit there, and fit ``C10`` with one slice first.
         loss : {"residual", "rms_gradient"} or callable
             Objective to minimize. A callable is passed the reconstruction after a
-            differentiable :meth:`reconstruct` and must return a scalar tensor.
+            differentiable :meth:`reconstruct` and must return a scalar tensor. The optimizer
+            sees the residual divided by the fraction of the data it explains at the start,
+            ``1 - residual``. A weakly scattering sample at low dose leaves a residual near
+            one that changes by parts in ten thousand, which L-BFGS took for convergence
+            before its first step. Scaled this way, the changes are of order one whatever the
+            sample. ``_gradient_fit_history`` keeps the unscaled values.
         optimizer : {"lbfgs", "adam"}
             L-BFGS with a strong-Wolfe line search, or Adam.
         num_iterations : int, optional
@@ -1522,6 +1533,7 @@ class DirectPtychography(DirectPtychographyBase):
             return values
 
         history = []
+        loss_scale = []
 
         def evaluate():
             coefs, rotation, thicknesses = current()
@@ -1549,6 +1561,10 @@ class DirectPtychography(DirectPtychographyBase):
                     "return a tensor computed from the reconstruction."
                 )
             history.append({"loss": scalar(value), **snapshot(coefs, rotation, thicknesses)})
+            if loss == "residual":
+                if not loss_scale:
+                    loss_scale.append(1 / max(1 - scalar(value), 1e-12))
+                value = value * loss_scale[0]
             return value
 
         if optimizer == "lbfgs":
@@ -1796,6 +1812,567 @@ class DirectPtychography(DirectPtychographyBase):
 
         self.reconstruct(verbose=False, **reconstruct_kwargs)
 
+        return self
+
+    def fit_scan_sampling(
+        self,
+        method: Literal["shadow_image", "parallax_image"] = "shadow_image",
+        anisotropic: bool = False,
+        frequency_band: tuple[float, float] | None = None,
+        scale_range: tuple[float, float] = (0.8, 1.25),
+        num_scales: int | None = None,
+        polynomial_order: int = 3,
+        upsampling_factor: int | None = None,
+        max_batch_size: int | None = None,
+        neighbor_order: int | None = None,
+        window_sigma: float | None = None,
+        apply: bool = True,
+        verbose=None,
+        **reconstruct_kwargs,
+    ):
+        """
+        Fit the scan steps against the detector sampling, from the Thon rings of the shadow
+        image in the bright-field disk or of the parallax image.
+
+        A scan step off by ``a_s`` and a detector sampling off by ``a_f`` scale the defocus
+        that a shift fit returns by ``a_s / a_f``. A reconstruction made with it carries a
+        leftover defocus of ``(1 - 1/m) C10``, where ``m = a_s a_f``, so its transfer has zero
+        crossings that move with the defocus. Averaging particles from micrographs at different
+        defocus then cancels the signal at those frequencies (Li et al., Ultramicroscopy 287,
+        114445, 2026). Iterative ptychography cannot detect it either, since a strongly
+        defocused probe's data barely depend on it. Both methods fit ``m``, and with
+        ``anisotropic`` the step along each scan axis and the angle between the axes. Only the
+        product is measurable. The pixel size left after the fit is set by the detector
+        calibration, which a known lattice or a fit of a map to an atomic model corrects.
+
+        ``"shadow_image"``, the default, fits the rings of the shadow image that a defocused
+        probe casts in the bright-field disk, and needs no alignment. The cross-spectra of
+        neighbouring patterns, with their peaks moved to the origin, give the shadow image's
+        power spectrum without the shot-noise floor of a single pattern's spectrum (Lorenzen et
+        al., bioRxiv 2026, doi:10.64898/2026.11.20.768111). Its rings give the defocus in the
+        detector's own calibration, and with ``G``, the shift of the shadow per scan step, the
+        step vectors of the scan axes. It reuses ``G`` and the spectrum from
+        :meth:`fit_hyperparameters_ronchigram`. The rings have to be resolved across the
+        bright-field disk: on simulated cryo data a disk 65 pixels across worked, and one 33
+        pixels across did not. On EMPIAR-12236 (apoferritin, a 128 x 128 scan at 20 A and a
+        disk 78 pixels across) it agreed with the parallax image on ``m`` within 0.7% and took
+        seconds, where the parallax image took 90 s at the upsampling its rings need.
+
+        ``"parallax_image"`` fits the rings of the parallax image, which suits a bright-field
+        disk too small to resolve the shadow's rings. The image at frequency ``q`` comes from
+        the two double overlaps of the aperture, centred at ``+-q/2`` on the detector. Its
+        rings are drawn by the shifts the alignment applies there, so they follow
+        ``sin(m chi(q))`` of the aberrations used to align, whatever the true ones. The
+        alignment has to be close enough that the rings survive: ``C10`` and ``C12`` within
+        about 5% and the rotation within a few degrees. On simulated cryo data a seed 10% below
+        the true defocus moved ``m`` by 0.5%, and one 10% above failed. On EMPIAR-12236 an
+        alignment with ``C10`` 4% above that of :meth:`fit_hyperparameters_ronchigram` moved
+        ``m`` by 1.4%. Fit them first with :meth:`fit_hyperparameters_ronchigram` or
+        :meth:`fit_hyperparameters_gradient`, since at cryo doses the per-image shift fit of
+        :meth:`fit_hyperparameters_cross_correlation` often landed outside that range. The
+        image is aligned with ``C10``, ``C12`` and ``phi12`` only. Higher-order shifts vary
+        across the double overlaps, so their rings do not follow ``chi``, and aligning a
+        simulation with its spherical aberration biased ``m`` by 1 to 2%.
+
+        Parameters
+        ----------
+        method : {"shadow_image", "parallax_image"}
+            Which image's Thon rings to fit.
+        anisotropic : bool
+            After the search for ``m``, fit the rings with a general quadratic phase, which
+            gives the step vector of each scan axis, so a different step along each axis and a
+            shear. The two extra parameters cost precision, which improves with the field of
+            view. On simulated cryo data (20 A step, 2 um defocus) with equal steps, each step
+            from the parallax image came within 0.5% at 25 e/A^2 and 1.9% at 10 e/A^2 on a
+            64 x 64 scan, and within 0.4% and 0.6% on a 128 x 128 scan, while ``m`` alone was
+            within 0.4%. From the shadow image they came within 0.9% and 2.6% on the smaller
+            scan, and within 0.3% and 0.6% on the larger. Steps 3% apart came out within 0.9%
+            on each axis with either method on the smaller scan. Both methods take the detector
+            pixels as square and the patterns as undistorted, so an elliptical distortion of
+            the patterns passes into the anisotropic fit, though hardly into ``m``. On
+            EMPIAR-12236 the bright-field disk was 0.7% elliptical, and making it round changed
+            the step along each axis by up to 0.9% and the shear by 0.5 degrees, while ``m``
+            moved by 0.05%.
+        frequency_band : tuple of float, optional
+            The band of the spectrum to fit. For the parallax image, ``(q_min, q_max)`` in
+            inverse Angstrom, by default from the first ring's maximum for the fitted ``C10``
+            up to the band limit ``2 alpha / lambda`` or 0.9 of the Nyquist frequency,
+            whichever is lower. For the shadow image, ``(tau_min, tau_max)`` in Angstrom, by
+            default from the first ring's maximum up to the probe radius ``C10 alpha`` or 0.9
+            of the detector's Nyquist frequency, whichever is lower.
+        scale_range : tuple of float
+            Range of ``m`` to search.
+        num_scales : int, optional
+            Grid points over ``scale_range``. The default steps the outermost ring by
+            ``pi / 16``.
+        polynomial_order : int
+            Degree of the smooth background and envelope fitted under the rings.
+        upsampling_factor : int, optional
+            Upsampling of the parallax image whose rings are fitted, and of the final
+            reconstruction. The rings must lie below the image's Nyquist frequency, and the fit
+            improves with every ring in the band, so bring ``u / (2 step)`` near
+            ``alpha / lambda``: about eight for a 20 A step at 4 mrad and 300 kV.
+        max_batch_size : int, optional
+            Bright-field pixels processed at once.
+        neighbor_order : int, optional
+            Shadow image only. Correlate each pattern with its neighbours up to this many steps
+            along each scan axis. Defaults to the value :meth:`fit_hyperparameters_ronchigram`
+            used, or 2.
+        window_sigma : float, optional
+            Shadow image only. Width of the Gaussian window on the bright-field disk, in
+            bright-field radii. Defaults to the value :meth:`fit_hyperparameters_ronchigram`
+            used, or 0.5.
+        apply : bool
+            Set the scan sampling to the fitted steps and refit ``C10``, ``C12``, ``phi12``
+            and the rotation so that the parallax shifts in pixels are unchanged. Other fitted
+            aberrations are divided by ``m``, and aberrations that were set rather than fitted
+            are kept. A shear cannot be represented on a rectangular scan grid, so it is
+            reported and left in.
+        verbose : bool, optional
+            Print the fitted factor and steps.
+        **reconstruct_kwargs
+            Passed to the final :meth:`reconstruct`, with ``upsampling_factor`` and
+            ``max_batch_size``.
+
+        Returns
+        -------
+        self
+            With ``m`` in ``scan_sampling_fit["scale"]``, the residual at every scale in
+            ``scan_sampling_fit["residuals"]``, the fitted step vectors of scan axes 0 and 1
+            as the columns of ``scan_sampling_fit["scan_matrix"]`` (Angstrom, in the frame of
+            the reconstruction), and their angle from perpendicular in
+            ``scan_sampling_fit["shear"]`` (degrees).
+        """
+        if verbose is None:
+            verbose = self.verbose
+        if method == "parallax_image":
+            if neighbor_order is not None or window_sigma is not None:
+                raise ValueError(
+                    "`neighbor_order` and `window_sigma` set the correlations of the shadow "
+                    "image, which method='parallax_image' does not use."
+                )
+            spectrum, grids, form, band, to_scan_matrix = self._parallax_image_rings(
+                upsampling_factor, frequency_band, max_batch_size
+            )
+        elif method == "shadow_image":
+            spectrum, grids, form, band, to_scan_matrix = self._shadow_image_rings(
+                neighbor_order, window_sigma, frequency_band
+            )
+        else:
+            raise ValueError(
+                f"`method` must be 'parallax_image' or 'shadow_image', got {method!r}"
+            )
+
+        # the outermost ring phase, which sets how finely m must be sampled
+        eigenvalue = float(torch.linalg.eigvalsh(form).abs().max())
+        chi_min, chi_max = (math.pi * self.wavelength * eigenvalue * q**2 for q in band)
+        if chi_max - chi_min < 2 * math.pi:
+            warnings.warn(
+                "Fewer than two Thon rings lie in the band, so the scan steps are poorly "
+                "determined. Widen `frequency_band`"
+                + (" or raise `upsampling_factor`." if method == "parallax_image" else "."),
+                stacklevel=2,
+            )
+        low, high = scale_range
+        if num_scales is None:
+            step = math.pi / 16 / max(chi_max, 1.0)
+            num_scales = int(min(max(math.ceil((high - low) / step) + 1, 51), 4001))
+        scales = torch.linspace(low, high, num_scales, dtype=torch.float64)
+
+        scale, residuals, inside = fit_thon_ring_scale(
+            spectrum, *grids, self.wavelength, form, band, scales, polynomial_order
+        )
+        if not inside:
+            warnings.warn(
+                f"The best scale, {scale:.4f}, is at the edge of `scale_range`; widen it.",
+                stacklevel=2,
+            )
+        ring_form = scale * form
+        if anisotropic:
+            ring_form = refine_thon_ring_form(
+                spectrum, *grids, self.wavelength, ring_form, band, polynomial_order
+            )
+        scan_matrix = to_scan_matrix(ring_form)
+        shear = self._scan_shear(scan_matrix)
+
+        self.scan_sampling_fit = {
+            "method": method,
+            "scale": scale,
+            "scales": scales.numpy(),
+            "residuals": residuals.numpy(),
+            "frequency_band": band,
+            "scan_matrix": scan_matrix,
+            "shear": shear,
+        }
+        steps = np.linalg.norm(scan_matrix, axis=0)
+        if apply:
+            self._apply_scan_matrix(scan_matrix)
+
+        if verbose:
+            print(
+                f"Scan step x detector sampling is off by m = {scale:.4f}. Fitted scan steps "
+                f"{tuple(round(float(s), 4) for s in steps)} A, {shear:+.2f} degrees from "
+                "perpendicular." + (" Applied to the scan sampling." if apply else "")
+            )
+
+        self.reconstruct(
+            upsampling_factor=upsampling_factor,
+            max_batch_size=max_batch_size,
+            verbose=False,
+            **reconstruct_kwargs,
+        )
+        return self
+
+    def _parallax_image_rings(self, upsampling_factor, frequency_band, max_batch_size):
+        """The amplitude spectrum of the parallax image aligned with ``C10``, ``C12`` and
+        ``phi12`` only, its frequency grids, the quadratic form of that alignment, the band to
+        fit, and the map from a fitted ring form to the step vectors of the scan axes."""
+        upsampling_factor = 1 if upsampling_factor is None else math.ceil(upsampling_factor)
+        current = self.hyperparameter_state.current_aberrations()
+        quadratic = {key: float(current.get(key, 0.0)) for key in ("C10", "C12", "phi12")}
+        higher_order = {
+            key: 0.0 for key in current if key.startswith("C") and key not in ("C10", "C12")
+        }
+
+        ctx = self._reconstruction_context(
+            bf_mask=None,
+            override_aberration_coefs=higher_order,
+            upsampling_factor=upsampling_factor,
+            override_rotation_angle=None,
+            deconvolution_kernel="prlx",
+            q_highpass=None,
+            q_lowpass=None,
+            butterworth_order=12,
+            band_limit=True,
+            parallax_flip_phase=False,
+            verbose=False,
+            use_initial_state=False,
+        )
+        sums = self._accumulate_kernel_sums(
+            ctx, slice_depths(1, device=self.device), "pure_phase", max_batch_size, False
+        )
+        image = torch.fft.ifft2(sums["phase"] * ctx["butterworth_env"]).real
+        window = torch.outer(
+            torch.hann_window(image.shape[0], periodic=False, dtype=image.dtype),
+            torch.hann_window(image.shape[1], periodic=False, dtype=image.dtype),
+        ).to(image.device)
+        amplitude = torch.fft.fft2((image - image.mean()) * window).abs()
+
+        form = quadratic_aberration_form(quadratic, self.wavelength)
+        if float(torch.linalg.eigvalsh(form).abs().max()) == 0:
+            raise ValueError("The rings are drawn by C10 and C12, which are both zero.")
+        c10 = abs(quadratic["C10"])
+        if frequency_band is None:
+            q_max = 0.9 * upsampling_factor / (2 * max(float(s) for s in self.scan_sampling))
+            band_limit = self._return_band_limit()
+            if band_limit is not None:
+                q_max = min(q_max, band_limit)
+            q_min = (2 * self.wavelength * c10) ** -0.5 if c10 > 0 else 0.1 * q_max
+            frequency_band = (q_min, q_max)
+        q_min, q_max = (float(q) for q in frequency_band)
+        if q_min >= q_max:
+            raise ValueError(
+                f"The band {q_min:.4g}-{q_max:.4g} 1/A is empty: the first Thon ring lies past "
+                "the Nyquist frequency or the band limit. Raise `upsampling_factor`."
+            )
+        recorded = np.array([float(s) for s in self.scan_sampling])
+
+        def to_scan_matrix(ring_form):
+            # The rings are pi lambda q^T D q with D = H Y. H is the aligning form, and Y
+            # relates the true scan steps to the recorded ones S, which makes the steps the
+            # columns of Y^-T S.
+            stretch = torch.linalg.solve(form, ring_form)
+            return torch.linalg.inv(stretch).T.numpy() * recorded[None, :]
+
+        return amplitude, (ctx["qxa"], ctx["qya"]), form, (q_min, q_max), to_scan_matrix
+
+    def _shadow_image_rings(self, neighbor_order, window_sigma, frequency_band):
+        """The power spectrum of the shadow image, with the same outputs as
+        :meth:`_parallax_image_rings`. Reuses the correlations of
+        :meth:`fit_hyperparameters_ronchigram` when they were made with the same settings."""
+        stored = getattr(self, "ronchigram_fit", None) or {}
+        if neighbor_order is None:
+            neighbor_order = stored.get("neighbor_order", 2)
+        if window_sigma is None:
+            window_sigma = stored.get("window_sigma", 0.5)
+        if (stored.get("neighbor_order"), stored.get("window_sigma")) != (
+            neighbor_order,
+            window_sigma,
+        ):
+            stored = self._shadow_correlations(neighbor_order, window_sigma)
+        shift_matrix = stored["shift_matrix"]
+        spectrum = torch.as_tensor(stored["spectrum"])
+
+        detector_sampling = np.array([float(s) for s in self.reciprocal_sampling])
+        tau_x, tau_y = (
+            torch.fft.fftfreq(n, float(d), dtype=torch.float64)
+            for n, d in zip(spectrum.shape, detector_sampling)
+        )
+        tau_x, tau_y = torch.meshgrid(tau_x, tau_y, indexing="ij")
+
+        # The parallax shift per inverse Angstrom on the detector is lambda R H, with H the
+        # defocus matrix in the detector frame and R the turn onto the scan frame. With the
+        # recorded steps S, -S G^-1 is that shift per detector pixel.
+        recorded = np.array([float(s) for s in self.scan_sampling])
+        parallax = -np.diag(recorded) @ np.linalg.inv(shift_matrix)
+        u, singular, vt = np.linalg.svd(parallax / detector_sampling[None, :] / self.wavelength)
+        turn = u @ vt
+        start = vt.T @ np.diag(singular) @ vt
+        defocus = math.sqrt(float(np.prod(singular)))
+        if frequency_band is None:
+            alpha = self._return_band_limit() * self.wavelength / 2
+            frequency_band = (
+                math.sqrt(self.wavelength * defocus / 2),
+                min(0.9 / (2 * detector_sampling.max()), defocus * alpha),
+            )
+        t_min, t_max = (float(t) for t in frequency_band)
+        if t_min >= t_max:
+            raise ValueError(
+                f"The band {t_min:.4g}-{t_max:.4g} A is empty: the defocus is too small for the "
+                "shadow image to show a Thon ring."
+            )
+
+        def to_scan_matrix(ring_form):
+            # The rings are sin^2(pi tau^T H^-1 tau / lambda), and the shadow moves by G per
+            # scan step, so the steps are -lambda R H dk G.
+            defocus_matrix = np.linalg.inv(ring_form.numpy()) / self.wavelength**2
+            return (
+                -self.wavelength
+                * turn
+                @ defocus_matrix
+                @ np.diag(detector_sampling)
+                @ shift_matrix
+            )
+
+        form = torch.as_tensor(np.linalg.inv(start) / self.wavelength**2)
+        return spectrum, (tau_x, tau_y), form, (t_min, t_max), to_scan_matrix
+
+    def _scan_shear(self, scan_matrix: np.ndarray) -> float:
+        """The angle of the scan axes from perpendicular in degrees, given their step vectors as
+        the columns of ``scan_matrix``. Warns when it moves the far edge of the scan by more
+        than a step."""
+        steps = np.linalg.norm(scan_matrix, axis=0)
+        shear = math.degrees(
+            math.asin(float(scan_matrix[:, 0] @ scan_matrix[:, 1] / np.prod(steps)))
+        )
+        edge_shift = abs(math.sin(math.radians(shear))) * max(self.scan_gpts)
+        if edge_shift > 1:
+            warnings.warn(
+                f"The scan axes are {shear:.2f} degrees from perpendicular, which displaces the "
+                f"far edge of the scan by {edge_shift:.1f} steps. A rectangular scan grid cannot "
+                "represent this, so the reconstruction keeps it.",
+                stacklevel=3,
+            )
+        return shear
+
+    def _apply_scan_matrix(self, scan_matrix: np.ndarray):
+        """Set the scan sampling to the lengths of the step vectors in the columns of
+        ``scan_matrix``, keeping the parallax shifts in pixels and so the alignment.
+
+        ``C10``, ``C12``, ``phi12`` and the rotation are refitted to the shifts at the new
+        sampling. Other fitted coefficients are divided by the mean change of the step, and
+        coefficients that were set rather than fitted are kept.
+        """
+        state = self.hyperparameter_state
+        current = state.current_aberrations()
+        quadratic = {key: float(current.get(key, 0.0)) for key in ("C10", "C12", "phi12")}
+        recorded = np.array([float(s) for s in self.scan_sampling])
+        steps = np.linalg.norm(scan_matrix, axis=0)
+        rotation_angle = state.current_rotation_angle()
+        shifts = self._return_lateral_shifts(rotation_angle, quadratic, self.bf_mask)
+        shifts = shifts * torch.as_tensor(
+            steps / recorded, dtype=shifts.dtype, device=shifts.device
+        )
+        refit = fit_aberrations_from_shifts(
+            shifts,
+            self.bf_mask,
+            self.wavelength,
+            self.gpts,
+            self.sampling,
+            reference_rotation=rotation_angle,
+        )
+        state.optimized_rotation_angle = refit.pop("rotation_angle")
+        mean_scale = math.sqrt(float(np.prod(recorded)) / abs(float(np.linalg.det(scan_matrix))))
+        refit.update(
+            {
+                key: current[key] / mean_scale
+                for key in state.optimized_keys
+                if key.startswith("C") and key not in refit
+            }
+        )
+        state.optimized_aberrations.update(refit)
+        state.optimized_keys |= set(refit) | {"rotation_angle"}
+        self.scan_sampling = tuple(float(s) for s in steps)
+
+    def _ronchigram_cross_spectra(self, neighbor_order: int, window_sigma: float):
+        """The cross-spectra of the shadow images at neighbouring probe positions, averaged
+        over the scan.
+
+        The shadow image of a pattern is its bright-field disk in ``vbf_stack``, less its own
+        weighted mean, times a Gaussian window of width ``window_sigma`` in inverse Angstrom.
+        Each is zero-padded to twice the detector grid and Fourier transformed, one scan row at
+        a time. Returns the scan offsets, the cross-spectra
+        ``(len(offsets), 2 * gpts[0], 2 * gpts[1])`` and the window's power spectrum divided by
+        its sum of squares, as numpy arrays.
+        """
+        bf_mask = self.bf_mask
+        gpts = tuple(int(n) for n in self.gpts)
+        pad = (2 * gpts[0], 2 * gpts[1])
+        kxa, kya = spatial_frequencies(gpts, self.sampling, device=self.device)
+        window = torch.exp(-(kxa.square() + kya.square()) / (2 * window_sigma**2))[bf_mask]
+        vbf_stack = self.vbf_stack
+        num_rows, num_cols = vbf_stack.shape[1:]
+        offsets = ronchigram_neighbor_offsets(neighbor_order)
+
+        def row_spectra(row):
+            values = vbf_stack[:, row, :].T
+            values = values - (values * window).sum(-1, keepdim=True) / window.sum()
+            patterns = torch.zeros((num_cols,) + gpts, dtype=values.dtype, device=values.device)
+            patterns[:, bf_mask] = values * window
+            return torch.fft.fft2(torch.fft.fftshift(patterns, dim=(-2, -1)), s=pad)
+
+        cross_spectra = torch.zeros(
+            (len(offsets),) + pad, dtype=torch.complex64, device=vbf_stack.device
+        )
+        counts = [0] * len(offsets)
+        spectra = {}
+        for row in range(num_rows):
+            for later in range(row, min(row + neighbor_order + 1, num_rows)):
+                if later not in spectra:
+                    spectra[later] = row_spectra(later)
+            spectra.pop(row - 1, None)
+            for index, (di, dj) in enumerate(offsets):
+                first, last = max(0, -dj), min(num_cols, num_cols - dj)
+                if row + di >= num_rows or last <= first:
+                    continue
+                cross_spectra[index] += (
+                    spectra[row][first:last].conj() * spectra[row + di][first + dj : last + dj]
+                ).sum(0)
+                counts[index] += last - first
+        cross_spectra = (
+            cross_spectra.cpu().to(torch.complex128)
+            / torch.tensor(counts, dtype=torch.float64)[:, None, None]
+        )
+
+        support = torch.zeros(gpts, dtype=window.dtype, device=window.device)
+        support[bf_mask] = window
+        overlap = torch.fft.fft2(torch.fft.fftshift(support), s=pad).abs().square()
+        overlap = overlap / support.square().sum()
+        return offsets, cross_spectra.numpy(), overlap.cpu().double().numpy()
+
+    def _shadow_correlations(self, neighbor_order: int, window_sigma: float) -> dict:
+        """``G``, the shift of the shadow image per scan step in detector pixels with a column
+        for each scan axis, and the shadow image's power spectrum, from the cross-spectra of
+        neighbouring patterns."""
+        if min(self.scan_gpts) <= neighbor_order:
+            raise ValueError(
+                f"A {self.scan_gpts} scan has no neighbours {neighbor_order} steps apart; "
+                "lower `neighbor_order`."
+            )
+        alpha = self._return_band_limit() * self.wavelength / 2
+        offsets, cross_spectra, overlap = self._ronchigram_cross_spectra(
+            neighbor_order, window_sigma * alpha / self.wavelength
+        )
+        shift_matrix = fit_shadow_shift_matrix(offsets, cross_spectra, overlap)
+        return {
+            "shift_matrix": shift_matrix,
+            "spectrum": origin_shifted_spectrum(offsets, cross_spectra, shift_matrix),
+            "neighbor_order": neighbor_order,
+            "window_sigma": window_sigma,
+        }
+
+    def fit_hyperparameters_ronchigram(
+        self,
+        neighbor_order: int = 2,
+        window_sigma: float = 0.5,
+        rotation_angle: float | None = None,
+        verbose=None,
+        **reconstruct_kwargs,
+    ):
+        """
+        Fit the defocus, astigmatism and rotation from how the shadow image in the bright-field
+        disk moves between neighbouring probe positions.
+
+        With a strongly defocused probe, each pattern's bright-field disk holds a shadow image
+        of the object, which moves across the detector as the probe steps. Following Lorenzen
+        et al. (bioRxiv 2026, doi:10.64898/2026.11.20.768111), the cross-correlations of
+        neighbouring patterns are averaged over the scan, and their peaks give ``G``, the shift
+        of the shadow per scan step. With the recorded steps, ``G`` gives the matrix that maps
+        a detector pixel to its parallax shift, and so ``C10``, ``C12``, ``phi12`` and the
+        rotation. It needs no starting values. Every pair of neighbours contributes, so this
+        holds up at doses where aligning single bright-field images does not. On simulated
+        cryo data (64 x 64 scan, 10 to 20 A steps, 1 to 2 um defocus, 10 to 25 e/A^2), ``C10``
+        came within 1.2% and the rotation within 0.7 degrees, where
+        :meth:`fit_hyperparameters_cross_correlation` missed ``C10`` by up to 23% and the
+        rotation by up to 24 degrees at 10 e/A^2.
+
+        The starting peaks are searched for more than two detector pixels from zero shift,
+        since what does not move with the probe correlates there, so the shadow has to move
+        by more than two detector pixels per scan step.
+
+        The same correlations give the Thon rings of the shadow image, which
+        ``fit_scan_sampling(method="shadow_image")`` fits for the scan steps, reusing what
+        this method stores.
+
+        Parameters
+        ----------
+        neighbor_order : int
+            Correlate each pattern with its neighbours up to this many steps along each scan
+            axis.
+        window_sigma : float
+            Width of the Gaussian window on the bright-field disk, in bright-field radii.
+        rotation_angle : float, optional
+            Of the two solutions the shifts allow, the detector turned by 180 degrees with
+            ``C10`` and ``C12`` negated, return the one nearer this rotation. The stored one by
+            default.
+        verbose : bool, optional
+            Print the fitted values.
+        **reconstruct_kwargs
+            Passed to the final :meth:`reconstruct`.
+
+        Returns
+        -------
+        self
+            With the fit in :attr:`hyperparameter_state`. ``ronchigram_fit`` holds ``G`` in
+            ``"shift_matrix"`` (detector pixels per scan step, a column for each scan axis),
+            the shadow image's power spectrum in ``"spectrum"``, and the ``neighbor_order``
+            and ``window_sigma`` they were made with.
+        """
+        if verbose is None:
+            verbose = self.verbose
+        state = self.hyperparameter_state
+        if rotation_angle is None:
+            rotation_angle = state.current_rotation_angle()
+        self.ronchigram_fit = self._shadow_correlations(neighbor_order, window_sigma)
+
+        # the pattern at r is the object at r + P k, with P the parallax shift per detector
+        # pixel, so it moves by -P^-1 S per scan step of the recorded steps S
+        recorded = np.array([float(s) for s in self.scan_sampling])
+        detector_sampling = np.array([float(s) for s in self.reciprocal_sampling])
+        parallax = -np.diag(recorded) @ np.linalg.inv(self.ronchigram_fit["shift_matrix"])
+        kxa, kya = spatial_frequencies(self.gpts, self.sampling, device=self.device)
+        pixels = torch.stack((kxa[self.bf_mask], kya[self.bf_mask]), -1)
+        pixels = pixels / torch.as_tensor(
+            detector_sampling, dtype=pixels.dtype, device=pixels.device
+        )
+        shifts = pixels @ torch.as_tensor(parallax.T, dtype=pixels.dtype, device=pixels.device)
+        fitted = fit_aberrations_from_shifts(
+            shifts,
+            self.bf_mask,
+            self.wavelength,
+            self.gpts,
+            self.sampling,
+            reference_rotation=rotation_angle,
+        )
+        state.clear_optimized()
+        state.optimized_rotation_angle = fitted.pop("rotation_angle")
+        state.optimized_aberrations = validate_aberration_coefficients(fitted)
+        state.optimized_keys = {"C10", "C12", "phi12", "rotation_angle"}
+
+        if verbose:
+            print("Optimized state:\n\n", self.hyperparameter_state)
+
+        self.reconstruct(verbose=False, **reconstruct_kwargs)
         return self
 
     #: every kernel, in the order :meth:`_reconstruct_all_permutations` returns them
