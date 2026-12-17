@@ -202,22 +202,39 @@ class PairAngleDistributionFunction:
         split_counts: bool = False,
         seed: int = 0,
         detector_clusters: "DetectorClusters | None" = None,
+        detector_bias_mode: str = "analytic",
     ):
+        if detector_bias_mode not in ("analytic", "mc"):
+            raise ValueError(
+                f"detector_bias_mode must be 'analytic' or 'mc', got {detector_bias_mode!r}"
+            )
         self.energy = energy
         self.wavelength = electron_wavelength_angstrom(energy) if energy else 0.0
         items = list(data) if isinstance(data, (list, tuple)) else data
         if isinstance(data, (Dataset4dstem, Polar4dstem)) or hasattr(data, "array"):
             items = [data]
 
+        use_analytic_bias = detector_clusters is not None and detector_bias_mode == "analytic"
+        mc_clusters = None if use_analytic_bias else detector_clusters
         gen = torch.Generator().manual_seed(seed)
         sum_M = sum_S = sum_B = None
+        sum_raw = None
+        sum_origin = np.zeros(2, dtype=np.float64)
+        analytic_offsets = None
         self.n_patterns = 0
         for item in items:
             patterns = _PolarPatterns(
-                item, origin, ellipse_params, n_phi, split_counts, detector_clusters
+                item, origin, ellipse_params, n_phi, split_counts, mc_clusters,
+                track_mean=use_analytic_bias,
             )
             if sum_M is None:
                 self._set_geometry(patterns.n_phi, patterns.q, fq)
+                if use_analytic_bias:
+                    if patterns.offsets is None:
+                        raise ValueError(
+                            "detector_clusters needs detector counts, not polar data"
+                        )
+                    analytic_offsets = patterns.offsets
             elif patterns.q.size != self.q.size:
                 raise ValueError("all datasets need the same radial axis")
             size = int(max_memory_gb * 1e9 / patterns.bytes_per_pattern)
@@ -236,6 +253,9 @@ class PairAngleDistributionFunction:
                     B = _moment_sums([self._harmonics(x) - mu for x in noise])[1]
                     sum_B = B if sum_B is None else sum_B + B
                     del noise, expected, mu, B
+            if use_analytic_bias and patterns.sum_raw is not None:
+                sum_raw = patterns.sum_raw if sum_raw is None else sum_raw + patterns.sum_raw
+                sum_origin += patterns.origins.double().sum(dim=0).numpy()
 
         if self.n_patterns == 0:
             raise ValueError("data contains no diffraction patterns")
@@ -261,6 +281,19 @@ class PairAngleDistributionFunction:
             raise ValueError(
                 f"radial window [{self.k_min:.4g}, {self.k_max:.4g}] contains no q bins"
             )
+        if use_analytic_bias and sum_raw is not None:
+            mean_origin = sum_origin / self.n_patterns
+            sum_B = self.n_patterns * _analytic_cluster_bias(
+                sum_raw / self.n_patterns,
+                mean_origin,
+                analytic_offsets,
+                self._f2,
+                self.n_phi,
+                self.n_max,
+                detector_clusters,
+                split_counts=split_counts,
+                k_active=np.flatnonzero(self.window > 0),
+            )
         self.damping = damping
         self.weight = self.window * (
             np.exp(-((self.q / (damping * self.k_max)) ** 2)) if damping else 1.0
@@ -275,10 +308,16 @@ class PairAngleDistributionFunction:
         if sum_B is not None:
             self.detector_bias = (sum_B / (self.n_patterns * scale**2)).numpy()
             if self.n_patterns > 1:
-                w = np.outer(self.window, self.window)[None]
-                fluctuation = (np.abs(self._part("fluctuation")[1:]) * w).sum()
-                bias = (np.abs(self.detector_bias[1:]) * w).sum()
-                self.detector_bias_fraction = float(bias / fluctuation)
+                w = self.window**2
+                fluctuation = (
+                    np.diagonal(self._part("fluctuation")[1:], axis1=1, axis2=2).real * w[None]
+                ).sum()
+                bias = (
+                    np.diagonal(self.detector_bias[1:], axis1=1, axis2=2).real * w[None]
+                ).sum()
+                self.detector_bias_fraction = (
+                    float(bias / fluctuation) if fluctuation > 0 else float("nan")
+                )
             self.second_moment = self.second_moment - self.detector_bias
         self._check_centering()
 
@@ -397,6 +436,8 @@ class PairAngleDistributionFunction:
         order_taper: bool = True,
         sv_cutoff: float = 0.05,
         remove_self: bool | None = None,
+        angular_psf: bool | tuple[float, float] = False,
+        nonneg_self: bool = False,
     ):
         """
         PADF Theta(r, r', theta) in real space.
@@ -464,7 +505,9 @@ class PairAngleDistributionFunction:
             self.n_values = np.arange(1, (self.n_max if n_max is None else n_max) + 1)
             G = self._real_space_beam(S[self.n_values])
         if self.remove_self:
-            G_self, G0_self, u, h = self._self_term(G)
+            G_self, G0_self, u, h = self._self_term(
+                G, angular_psf=angular_psf, nonneg=nonneg_self
+            )
             G = G - G_self
             self.G, self.G_self, self.G0_self = G.numpy(), G_self.numpy(), G0_self.numpy()
             self.self_amplitude = (u, h)
@@ -488,21 +531,57 @@ class PairAngleDistributionFunction:
             out = _harmonic_sum(G, self.n_values, theta, self.order_taper)
         return theta, out if G0 is None else out + G0[:, :, None]
 
-    def _length_image(self, order, u):
+    def angular_transfer(
+        self,
+        k_alpha: float | None = None,
+        sigma_det: float = 0.0,
+        orders=None,
+    ) -> np.ndarray:
+        """
+        Angular transfer function T_m(q) of a finite bright-field disk (radius
+        k_alpha, 1/A; default self.bright_field_radius) and detector PSF
+        (Gaussian width sigma_det, 1/A) on ring harmonics of order m:
+
+            T_m(q) = [2 J_1(m k_alpha / q) / (m k_alpha / q)]
+                     * exp(-0.5 * (m sigma_det / q)^2).
+
+        Returns (len(orders), n_q) float64 array.
+        """
+        ka = float(self.bright_field_radius if k_alpha is None else k_alpha)
+        sd = float(sigma_det)
+        if orders is None:
+            orders = np.arange(self.n_max + 1)
+        orders = np.asarray(orders, dtype=np.float64)
+        q = np.maximum(self.q, 1e-12)
+        x = orders[:, None] * ka / q[None, :]
+        jinc = np.where(x > 1e-8, 2.0 * jv(1, x) / np.where(x > 1e-8, x, 1.0), 1.0)
+        gauss = np.exp(-0.5 * (orders[:, None] * sd / q[None, :]) ** 2) if sd > 0 else 1.0
+        return jinc * gauss
+
+    def _length_image(self, order, u, radial_transfer=None):
         """(Nr, Nu) band-limited image in r of pair vectors of each length u, for one order."""
         du = u[1] - u[0]
+        t_q = 1.0 if radial_transfer is None else np.asarray(radial_transfer, dtype=np.float64)[:, None]
         if self.model == "sphere":
-            Kr = spherical_jn(order, 2 * np.pi * np.outer(self.q, u)) * (u**2 * du)[None, :]
+            Kr = spherical_jn(order, 2 * np.pi * np.outer(self.q, u)) * (u**2 * du)[None, :] * t_q
             K = (
                 self._kernel_martin(order)
                 if self.method == "martin"
                 else self._kernel_sphere(order)
             )
             return K @ torch.from_numpy(Kr)
-        Kr = jv(order, 2 * np.pi * np.outer(self.q_perp, u)) * (u * du)[None, :]
+        Kr = jv(order, 2 * np.pi * np.outer(self.q_perp, u)) * (u * du)[None, :] * t_q
         return self._kernel_beam(order) @ torch.from_numpy(Kr)
 
-    def _self_term(self, G, band: float = 0.5, u_step: float = 0.1, ridge: float = 1e-2):
+    def _self_term(
+        self,
+        G,
+        band: float = 0.5,
+        u_step: float = 0.1,
+        ridge: float = 1e-2,
+        angular_psf: bool | tuple[float, float] = False,
+        nonneg: bool = False,
+    ):
         """
         Fit the self term of the order coefficients G. A pair vector of length u
         adds c_k A_k(r, u) A_k(r', u) to order k, with A_k the band-limited image
@@ -510,6 +589,11 @@ class PairAngleDistributionFunction:
         alike) or 1 and (-1)^n (beam, one amplitude per direction). The
         amplitudes h(u) are fitted to G where |r - r'| <= band (A), by least
         squares with a ridge of `ridge` times the mean diagonal.
+
+        angular_psf : if True, weights each order by angular_transfer() using
+            self.bright_field_radius; if (k_alpha, sigma_det), uses those values
+            (in 1/A).
+        nonneg : if True, enforces h(u) >= 0 via projected active-set NNLS.
 
         Returns G_self (like G), its order-0 part G0_self (Nr, Nr), u (Nu,) and
         h (directions, Nu).
@@ -525,7 +609,12 @@ class PairAngleDistributionFunction:
             if self.model == "sphere"
             else [np.ones(orders.size), (-1.0) ** orders]
         )
-        images = [self._length_image(int(o), u) for o in orders]
+        if angular_psf:
+            ka, sd = (None, 0.0) if angular_psf is True else angular_psf
+            T_ord = self.angular_transfer(k_alpha=ka, sigma_det=sd, orders=orders)
+            images = [self._length_image(int(o), u, T_ord[k]) for k, o in enumerate(orders)]
+        else:
+            images = [self._length_image(int(o), u) for o in orders]
         n_h = len(signs) * u.size
         AtA = torch.zeros((n_h, n_h), dtype=torch.float64)
         Atb = torch.zeros(n_h, dtype=torch.float64)
@@ -534,7 +623,12 @@ class PairAngleDistributionFunction:
             AtA += rows.T @ rows
             Atb += rows.T @ G[k].real[ir, jr]
         damp = ridge * torch.trace(AtA) / n_h * torch.eye(n_h, dtype=torch.float64)
-        h = torch.linalg.solve(AtA + damp, Atb).reshape(len(signs), u.size)
+        Q_mat = AtA + damp
+        if nonneg:
+            h_flat = _nnls_solve(Q_mat.numpy(), Atb.numpy())
+            h = torch.from_numpy(h_flat).reshape(len(signs), u.size)
+        else:
+            h = torch.linalg.solve(Q_mat, Atb).reshape(len(signs), u.size)
         G_self = torch.stack(
             [
                 sum(float(c[k]) * (A * hc) @ A.T for c, hc in zip(signs, h))
@@ -1029,8 +1123,9 @@ class BodyTerms(NamedTuple):
 class OrderParameter(NamedTuple):
     """Result of order_parameter: the crystalline ordering Omega, its standard
     error and confidence interval (by default the 10th to 90th percentile), the
-    ordering rho_b in each r_eff bin (nan where not measurable), and the
-    significance of the angular variance D_b + S_b of each bin, in jackknife
+    ordering rho_b in each r_eff bin (nan where not measurable), the
+    significance of the total angular variance D_b + S_b of each bin, and the
+    significance of the distinct-pair variance D_b alone, in jackknife
     standard errors."""
 
     value: float
@@ -1039,6 +1134,7 @@ class OrderParameter(NamedTuple):
     r_eff: np.ndarray
     profile: np.ndarray
     significance: np.ndarray
+    distinct_significance: np.ndarray | None = None
 
 
 def order_parameter(
@@ -1185,17 +1281,27 @@ def order_parameter(
     significance = torch.where(
         se_total > 0, total / torch.where(se_total > 0, se_total, 1.0), torch.inf * total.sign()
     )
+    distinct, se_distinct = full[:, 0], jackknife_se(jack[:, :, 0])
+    distinct_sig = torch.where(
+        se_distinct > 0,
+        distinct / torch.where(se_distinct > 0, se_distinct, 1.0),
+        torch.inf * distinct.sign(),
+    )
     measurable = significance >= z_min
     r_eff = 0.5 * (edges[:-1] + edges[1:])
     profile = torch.where(measurable, rho(full), torch.nan).numpy()
     if not measurable.any():
         nan = float("nan")
-        return OrderParameter(nan, nan, (nan, nan), r_eff, profile, significance.numpy())
+        return OrderParameter(
+            nan, nan, (nan, nan), r_eff, profile, significance.numpy(), distinct_sig.numpy()
+        )
     value = float(rho(full)[measurable].mean())
     se = float(jackknife_se(torch.stack([rho(j)[measurable].mean() for j in jack])))
     t = float(stdtrit(K - 1, 0.5 + 0.5 * confidence))
     interval = (max(value - t * se, 0.0), min(value + t * se, 1.0))
-    return OrderParameter(value, se, interval, r_eff, profile, significance.numpy())
+    return OrderParameter(
+        value, se, interval, r_eff, profile, significance.numpy(), distinct_sig.numpy()
+    )
 
 
 class _PolarPatterns:
@@ -1209,11 +1315,22 @@ class _PolarPatterns:
     counts (_ElectronRedraw) and their expected counts.
     """
 
-    def __init__(self, item, origin, ellipse_params, n_phi, split_counts, clusters=None):
+    def __init__(
+        self,
+        item,
+        origin,
+        ellipse_params,
+        n_phi,
+        split_counts,
+        clusters=None,
+        track_mean: bool = False,
+    ):
         self.split_counts = split_counts
         self.redraw = None if clusters is None else _ElectronRedraw(clusters)
+        self.track_mean = bool(track_mean)
+        self.sum_raw = None
         if isinstance(item, Polar4dstem):
-            if split_counts or clusters is not None:
+            if split_counts or clusters is not None or track_mean:
                 raise ValueError(
                     "split_counts and detector_clusters need the detector counts, not polar data"
                 )
@@ -1266,12 +1383,15 @@ class _PolarPatterns:
         def polar(x):
             return _sample_polar(x, origins, *self.offsets)
 
-        if not (self.split_counts or self.redraw is not None):
+        if not (self.split_counts or self.redraw is not None or self.track_mean):
             return [polar(raw)], None, None
         counts = raw.to(torch.float64)
         del raw
         if counts.min() < 0 or not torch.equal(counts, torch.round(counts)):
             raise ValueError("split_counts and detector_clusters need non-negative integer counts")
+        if self.track_mean:
+            s = counts.sum(dim=0)
+            self.sum_raw = s if self.sum_raw is None else self.sum_raw + s
         halves = self._halves(counts, gen, inplace=self.redraw is None)
         out = [polar(h) for h in halves]
         del halves
@@ -1289,6 +1409,263 @@ class _PolarPatterns:
         p = torch.tensor(0.5, dtype=torch.float64).expand_as(counts)
         half = torch.binomial(counts, p, generator=gen)
         return [half, counts.sub_(half) if inplace else counts - half]
+
+
+def _nnls_solve(Q: np.ndarray, c: np.ndarray, n_iter: int = 500) -> np.ndarray:
+    """Active-set non-negative least squares minimizing 0.5 a^T Q a - c^T a, a >= 0."""
+    n = c.size
+    a, P = np.zeros(n, dtype=np.float64), np.zeros(n, dtype=bool)
+    tol = 1e-12 * max(float(np.abs(c).max()), 1e-300)
+    for _ in range(n_iter):
+        w = c - Q @ a
+        if P.all() or float(np.where(P, -np.inf, w).max()) <= tol:
+            break
+        P[int(np.argmax(np.where(P, -np.inf, w)))] = True
+        while True:
+            z = np.zeros(n, dtype=np.float64)
+            z[P] = np.linalg.solve(Q[np.ix_(P, P)], c[P])
+            if np.all(z[P] > 0):
+                a = z
+                break
+            neg = P & (z <= 0)
+            a = a + float(np.min(a[neg] / (a[neg] - z[neg]))) * (z - a)
+            P &= a > 1e-15
+            a[~P] = 0.0
+    return a
+
+
+def _analytic_cluster_bias(
+    mean_counts,
+    origin,
+    offsets_polar,
+    f2: torch.Tensor,
+    n_phi: int,
+    n_max: int,
+    clusters: "DetectorClusters",
+    split_counts: bool = True,
+    k_active=None,
+    max_shift: int = 6,
+) -> torch.Tensor:
+    """
+    Exact analytic second-moment bias B_n(k, k') of a compound Poisson counting
+    detector with mean pattern `mean_counts` (H, W) and isolated events
+    `clusters`, under the exact bilinear polar transform at `origin` = (r0, c0).
+
+    For each electron arriving with rate lambda(u) = mean_counts(u) / gain and
+    stamping an event E(p), the exact cross-covariance between detector pixels
+    x and x + s (times 4 for 50/50 split counts, matching _moment_sums) is
+    W_s(x) = sum_u lambda(u) (E[E(x-u) E(x+s-u)] - split * delta_{s,0} E[E(x-u)]).
+    """
+    rate = torch.as_tensor(mean_counts, dtype=torch.float64) / clusters.counts_per_electron
+    H, W = rate.shape
+    off_np = np.asarray(clusters.offsets, dtype=np.int64)
+    cnt_np = np.asarray(clusters.counts, dtype=np.float64)
+    sizes_np = np.asarray(clusters.sizes, dtype=np.int64)
+    n_ev = sizes_np.size
+    rad = min(int(np.abs(off_np).max()) if off_np.size else 0, max_shift)
+    w = 2 * rad + 1
+    s_max = min(2 * rad, max_shift)
+    sw = 2 * s_max + 1
+
+    # Vectorized accumulation of event-pair second-moment kernels h[sr, sc, r1, c1]
+    h_np = np.zeros((sw, sw, w, w), dtype=np.float64)
+    starts = np.cumsum(sizes_np) - sizes_np
+    for sz in np.unique(sizes_np):
+        sel_ev = np.flatnonzero(sizes_np == sz)
+        idx = starts[sel_ev, None] + np.arange(sz)[None, :]  # (Nev_s, sz)
+        o = off_np[idx]  # (Nev_s, sz, 2)
+        c = cnt_np[idx]  # (Nev_s, sz)
+        r1 = o[:, :, 0]
+        c1 = o[:, :, 1]
+        sr = o[:, None, :, 0] - r1[:, :, None]
+        sc = o[:, None, :, 1] - c1[:, :, None]
+        val = c[:, :, None] * c[:, None, :]
+        if split_counts:
+            diag = np.eye(sz, dtype=bool)[None]
+            val = val - np.where(diag, c[:, :, None], 0.0)
+        ok = (
+            (np.abs(r1[:, :, None]) <= rad)
+            & (np.abs(c1[:, :, None]) <= rad)
+            & (np.abs(sr) <= s_max)
+            & (np.abs(sc) <= s_max)
+        )
+        r1_b = np.broadcast_to(r1[:, :, None], ok.shape)[ok] + rad
+        c1_b = np.broadcast_to(c1[:, :, None], ok.shape)[ok] + rad
+        np.add.at(h_np, (sr[ok] + s_max, sc[ok] + s_max, r1_b, c1_b), val[ok])
+    h_np /= n_ev
+
+    # Prune negligible shift offsets to bound memory and runtime
+    shift_strength = np.abs(h_np).sum(axis=(2, 3))
+    thresh = 1e-4 * float(shift_strength.max()) if shift_strength.size else 0.0
+    nz_s = np.argwhere(shift_strength > max(thresh, 0.0))
+    if nz_s.size > 0:
+        eff_s_max = int(np.max(np.abs(nz_s - s_max)))
+    else:
+        eff_s_max = 0
+    eff_sw = 2 * eff_s_max + 1
+    W_lut = torch.zeros((eff_sw, eff_sw, H, W), dtype=torch.float64)
+    if nz_s.size > 0:
+        kernels = torch.stack(
+            [torch.from_numpy(h_np[sr_i, sc_i]).flip(0, 1) for sr_i, sc_i in nz_s], dim=0
+        )[:, None]
+        W_all = torch.nn.functional.conv2d(rate[None, None], kernels, padding=rad)[0]
+        for idx, (sr_i, sc_i) in enumerate(nz_s):
+            W_lut[sr_i - s_max + eff_s_max, sc_i - s_max + eff_s_max] = W_all[idx]
+
+    offset_row, offset_col = offsets_polar
+    r_pos = float(origin[0]) + offset_row.double()
+    c_pos = float(origin[1]) + offset_col.double()
+    r0 = torch.floor(r_pos).long()
+    c0 = torch.floor(c_pos).long()
+    fr, fc = r_pos - r0, c_pos - c0
+    cr = torch.stack([r0, r0, r0 + 1, r0 + 1], dim=0)
+    cc = torch.stack([c0, c0 + 1, c0, c0 + 1], dim=0)
+    cw = torch.stack([(1 - fr) * (1 - fc), (1 - fr) * fc, fr * (1 - fc), fr * fc], dim=0)
+    in_b = (cr >= 0) & (cr < H) & (cc >= 0) & (cc < W)
+    cw = torch.where(in_b, cw, torch.zeros_like(cw))
+    cr = cr.clamp(0, H - 1)
+    cc = cc.clamp(0, W - 1)
+
+    n_k = offset_row.shape[1]
+    k_lo_act = 0 if k_active is None or len(k_active) == 0 else int(np.min(k_active))
+    k_hi_act = n_k - 1 if k_active is None or len(k_active) == 0 else int(np.max(k_active))
+    max_dk = eff_s_max + 2
+    C_pol = torch.zeros((n_phi, n_k, n_k), dtype=torch.float64)
+
+    # Exploit C_pol[dphi, k, k'] = C_pol[-dphi, k', k] so only dk >= 0 is computed
+    # And skip k outside [k_lo_act, k_hi_act] (cuts inner-ring dphi wrap-around!)
+    dphi_max_global = (
+        n_phi // 2
+        if k_lo_act <= eff_s_max + 2
+        else min(n_phi // 2, int(np.ceil((eff_s_max + 3.0) / (k_lo_act * 2.0 * np.pi / n_phi))) + 1)
+    )
+    for dk in range(0, min(max_dk + 1, n_k)):
+        ks = torch.arange(k_lo_act, min(k_hi_act + 1, n_k - dk))
+        if ks.numel() == 0:
+            continue
+        kp = ks + dk
+        r1_k, c1_k = r_pos[:, ks], c_pos[:, ks]
+        r2_k, c2_k = r_pos[:, kp], c_pos[:, kp]
+        cr1, cc1, cw1 = cr[:, :, ks], cc[:, :, ks], cw[:, :, ks]
+        cr2, cc2, cw2 = cr[:, :, kp], cc[:, :, kp], cw[:, :, kp]
+        if dk == 0:
+            dphi_list = list(range(0, dphi_max_global + 1))
+        else:
+            dphi_list = sorted(
+                set(range(0, dphi_max_global + 1)) | set(range(max(0, n_phi - dphi_max_global), n_phi))
+            )
+        for dphi in dphi_list:
+            dr_approx = (torch.roll(r2_k, -dphi, dims=0) - r1_k).abs()
+            dc_approx = (torch.roll(c2_k, -dphi, dims=0) - c1_k).abs()
+            active_k = ((dr_approx <= eff_s_max + 2) & (dc_approx <= eff_s_max + 2)).any(dim=0)
+            if not active_k.any():
+                continue
+            ak = torch.nonzero(active_k, as_tuple=True)[0]
+            r1a, c1a, w1a = cr1[:, :, ak], cc1[:, :, ak], cw1[:, :, ak]
+            r2a = torch.roll(cr2[:, :, ak], -dphi, dims=1)
+            c2a = torch.roll(cc2[:, :, ak], -dphi, dims=1)
+            w2a = torch.roll(cw2[:, :, ak], -dphi, dims=1)
+            sr = r2a[None] - r1a[:, None]
+            sc = c2a[None] - c1a[:, None]
+            ok = (sr.abs() <= eff_s_max) & (sc.abs() <= eff_s_max)
+            sr_c = (sr + eff_s_max).clamp(0, eff_sw - 1)
+            sc_c = (sc + eff_s_max).clamp(0, eff_sw - 1)
+            vals = torch.where(
+                ok,
+                W_lut[sr_c, sc_c, r1a[:, None].expand_as(sr), c1a[:, None].expand_as(sc)],
+                torch.zeros(1, dtype=torch.float64),
+            )
+            contrib = (w1a[:, None] * w2a[None] * vals).sum(dim=(0, 1, 2))
+            C_pol[dphi, ks[ak], kp[ak]] = contrib
+            rev = (-dphi) % n_phi
+            C_pol[rev, kp[ak], ks[ak]] = contrib
+
+    B = torch.fft.rfft(C_pol, dim=0)[: n_max + 1] / (n_phi**2)
+    return B / (f2[None, :, None] * f2[None, None, :])
+
+
+def speckle_coherence(
+    data,
+    origin=None,
+    ellipse_params=None,
+    n_phi: int = 180,
+    k_min: float | None = None,
+    k_max: float | None = None,
+    max_pairs: int = 2048,
+    seed: int = 0,
+) -> dict[str, float]:
+    """
+    Adjacent-scan-position correlation of angular-only fluctuations (n >= 1,
+    after subtracting the scan mean pattern).
+
+    When the scan step is smaller than the probe FWHM, coherent speckle produces
+    a positive correlation between neighboring scan positions, whereas
+    incoherent illumination (or pure shot/detector noise) gives ~0.
+    Returns dict(row, col, mean, n_pairs).
+    """
+    ds = as_dataset4dstem(data)
+    scan_row, scan_col, n_row, n_col = ds.shape
+    if scan_row < 2 and scan_col < 2:
+        raise ValueError("speckle_coherence needs a scan with at least 2 adjacent positions")
+    origins = np.broadcast_to(
+        np.asarray(_pattern_origin(ds, origin), dtype=float), (scan_row, scan_col, 2)
+    )
+    radial_max = _shared_radial_max(origins, n_row, n_col, ellipse_params, 0.0, 1.0)
+    offset_row, offset_col, _, radial_bins = _build_polar_sampling_offsets(
+        ellipse_params, n_phi, 0.0, radial_max, 1.0, False
+    )
+    dq = float(np.asarray(ds.sampling)[-1])
+    q = np.arange(radial_bins.numel(), dtype=np.float64) * dq
+    arr = _pattern_array(ds)
+    rng = np.random.default_rng(seed)
+
+    def sample_polar_at(coords):
+        raw = torch.stack(
+            [torch.as_tensor(arr[int(r), int(c)], dtype=torch.float64) for r, c in coords], dim=0
+        )
+        ori = torch.as_tensor(
+            np.array([origins[int(r), int(c)] for r, c in coords], dtype=np.float32)
+        )
+        return _sample_polar(raw, ori, offset_row, offset_col)
+
+    # Estimate mean pattern from a random subset to center fluctuations
+    n_tot = scan_row * scan_col
+    pick = rng.choice(n_tot, size=min(256, n_tot), replace=False)
+    mean_pol = sample_polar_at([(p // scan_col, p % scan_col) for p in pick]).mean(dim=0)
+    m0 = mean_pol.mean(dim=0).numpy()
+    bf = _bright_field_radius(q, m0)
+    k0 = (bf + 2 * dq) if k_min is None else float(k_min)
+    k1 = float(q[-1]) if k_max is None else float(k_max)
+    sel = torch.from_numpy((q >= k0) & (q <= k1))
+    if not sel.any():
+        raise ValueError(f"no q bins in [{k0}, {k1}]")
+
+    def axis_corr(pairs):
+        if not pairs:
+            return float("nan"), 0
+        if len(pairs) > max_pairs:
+            idx = rng.choice(len(pairs), size=max_pairs, replace=False)
+            pairs = [pairs[i] for i in idx]
+        pa = sample_polar_at([a for a, _ in pairs]) - mean_pol[None]
+        pb = sample_polar_at([b for _, b in pairs]) - mean_pol[None]
+        # Remove n = 0 (azimuthal mean per ring) so only angular fluctuations remain
+        pa = (pa - pa.mean(dim=1, keepdim=True))[:, :, sel]
+        pb = (pb - pb.mean(dim=1, keepdim=True))[:, :, sel]
+        num = float((pa * pb).sum())
+        den = float(torch.sqrt((pa * pa).sum() * (pb * pb).sum()).clamp(min=1e-30))
+        return num / den, len(pairs)
+
+    row_pairs = [((r, c), (r + 1, c)) for r in range(scan_row - 1) for c in range(scan_col)]
+    col_pairs = [((r, c), (r, c + 1)) for r in range(scan_row) for c in range(scan_col - 1)]
+    c_row, n_row_p = axis_corr(row_pairs)
+    c_col, n_col_p = axis_corr(col_pairs)
+    vals = [v for v in (c_row, c_col) if np.isfinite(v)]
+    return dict(
+        row=c_row,
+        col=c_col,
+        mean=float(np.mean(vals)) if vals else float("nan"),
+        n_pairs=n_row_p + n_col_p,
+    )
 
 
 def _pattern_array(data):

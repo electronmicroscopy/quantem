@@ -28,6 +28,7 @@ from quantem.diffraction.padf import (
     detector_clusters,
     order_parameter,
     pair_vector_marks,
+    speckle_coherence,
 )
 from quantem.diffraction.wk_scattering_factors import compute_WK_factor
 
@@ -343,6 +344,8 @@ def test_order_parameter_removes_noise_bias():
 
     noise_only = order_parameter(noise, 0.1 * rng.normal(size=noise.shape), r, theta, (2.0, 4.0))
     assert np.isnan(noise_only.value) and np.isnan(noise_only.profile).all(), noise_only
+    assert omega.distinct_significance is not None and (omega.distinct_significance > 3.0).all()
+    assert np.all(noise_only.distinct_significance < 3.0)
 
 
 def test_self_term_removal(triangular):
@@ -409,3 +412,51 @@ def test_martin_method():
     for a in (70.5, 109.5):
         near = np.abs(theta - a) <= 15
         assert abs(theta[near][np.argmax(T[i, i, near])] - a) <= 3, f"peak near {a} deg"
+
+
+def test_analytic_bias_matches_mc_and_angular_psf_and_coherence(triangular):
+    """Analytic compound-Poisson charge-sharing bias agrees with MC redraw;
+    angular_transfer and nonneg_self run cleanly; speckle_coherence separates
+    correlated probes from independent noise."""
+    rng = np.random.default_rng(7)
+    electrons = rng.poisson(0.005, size=(300, 48, 48))
+    k, r, c = (np.repeat(x, electrons[np.nonzero(electrons)]) for x in np.nonzero(electrons))
+    shared = np.zeros((300, 48, 48))
+    np.add.at(shared, (k, r, c), 2)
+    step = np.array([(0, 1), (0, -1), (1, 0), (-1, 0)])[rng.integers(0, 4, k.size)]
+    r, c = r + step[:, 0], c + step[:, 1]
+    on = (r >= 0) & (r < 48) & (c >= 0) & (c < 48)
+    np.add.at(shared, (k[on], r[on], c[on]), 1)
+    ds = Dataset4dstem.from_array(
+        shared.reshape(15, 20, 48, 48), origin=(0, 0, -24, -24), sampling=(1, 1, 1, 1), units=["px"] * 4
+    )
+    clusters = detector_clusters(ds)
+    p_an = PairAngleDistributionFunction(
+        ds, k_min=4, k_max=20, n_phi=90, split_counts=True, detector_clusters=clusters,
+        detector_bias_mode="analytic",
+    )
+    p_mc = PairAngleDistributionFunction(
+        ds, k_min=4, k_max=20, n_phi=90, split_counts=True, detector_clusters=clusters,
+        detector_bias_mode="mc",
+    )
+    assert abs(p_an.detector_bias_fraction - p_mc.detector_bias_fraction) < 0.15
+    coh_noise = speckle_coherence(ds, origin=(24, 24), n_phi=60, k_min=4, k_max=20)
+    assert abs(coh_noise["mean"]) < 0.08, coh_noise
+
+    # Correlated scan: smooth spatially varying speckle across scan grid -> high coherence
+    base = rng.normal(size=(8, 8, 48, 48))
+    corr_scan = 0.25 * (
+        base + np.roll(base, 1, axis=0) + np.roll(base, 1, axis=1) + np.roll(np.roll(base, 1, axis=0), 1, axis=1)
+    ) + 5.0
+    ds_coh = Dataset4dstem.from_array(
+        corr_scan, origin=(0, 0, -24, -24), sampling=(1, 1, 1, 1), units=["px"] * 4
+    )
+    coh_sig = speckle_coherence(ds_coh, origin=(24, 24), n_phi=60, k_min=4, k_max=20)
+    assert coh_sig["mean"] > 0.35, coh_sig
+
+    intensity, _ = triangular
+    padf = _padf(intensity, (N_PX // 2, N_PX // 2))
+    T = padf.angular_transfer(k_alpha=0.05, sigma_det=0.01, orders=np.array([0, 6, 12]))
+    assert np.allclose(T[0], 1.0) and T[2, 10] < T[1, 10] < 1.0
+    padf.correlation("sphere", r_max=4.0, angular_psf=(0.05, 0.01), nonneg_self=True)
+    assert np.all(padf.self_amplitude[1] >= -1e-12)

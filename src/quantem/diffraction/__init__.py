@@ -8,6 +8,7 @@ from quantem.diffraction.padf import (
     detector_clusters as detector_clusters,
     order_parameter as order_parameter,
     pair_vector_marks as pair_vector_marks,
+    speckle_coherence as speckle_coherence,
 )
 from quantem.diffraction.bragg_vectors import BraggVectors as BraggVectors
 from quantem.diffraction.crystal import Crystal as Crystal
