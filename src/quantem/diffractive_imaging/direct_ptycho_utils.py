@@ -14,11 +14,13 @@ import math
 import warnings
 
 import numpy as np
+from scipy.optimize import minimize
 from tqdm.auto import tqdm
 
 from quantem.core.utils.imaging_utils import cross_correlation_shift_torch
 from quantem.core.utils.validators import validate_tensor
 from quantem.diffractive_imaging.complex_probe import (
+    aberration_surface,
     aberration_surface_cartesian_basis,
     cartesian_to_polar_aberrations,
     overlap_terms,
@@ -579,6 +581,228 @@ def fit_aberrations_from_shifts(
         "phi12": phi12.item(),
         "rotation_angle": torch.rad2deg(rotation_rad).item(),
     }
+
+
+def quadratic_aberration_form(aberration_coefs: dict, wavelength: float) -> torch.Tensor:
+    """The ``(2, 2)`` matrix ``H`` with ``chi(q) = pi lambda q^T H q`` for ``C10``, ``C12`` and
+    ``phi12``, in the frame of the ``(qx, qy)`` grids. Other coefficients are ignored."""
+    coefs = {key: float(aberration_coefs.get(key, 0.0)) for key in ("C10", "C12", "phi12")}
+    qx = torch.tensor([1.0, 0.0, 1.0], dtype=torch.float64)
+    qy = torch.tensor([0.0, 1.0, 1.0], dtype=torch.float64)
+    q, theta = polar_coordinates(qx, qy)
+    h = aberration_surface(q * wavelength, theta, wavelength, coefs) / (math.pi * wavelength)
+    off_diagonal = (h[2] - h[0] - h[1]) / 2
+    return torch.stack((torch.stack((h[0], off_diagonal)), torch.stack((off_diagonal, h[1]))))
+
+
+def thon_ring_residuals(
+    amplitude_spectrum: torch.Tensor,
+    qxa: torch.Tensor,
+    qya: torch.Tensor,
+    wavelength: float,
+    ring_forms: torch.Tensor,
+    frequency_band: tuple[float, float],
+    polynomial_order: int = 3,
+) -> torch.Tensor:
+    """How well Thon rings of each quadratic phase fit an amplitude spectrum.
+
+    For each ``(2, 2)`` matrix ``D`` in ``ring_forms`` the model is
+    ``B(|q|) + E(|q|) sin^2(pi lambda q^T D q)``. The background ``B`` and envelope ``E`` are
+    Legendre polynomials in ``|q|`` of degree ``polynomial_order``, fitted by least squares
+    over the band ``q_min <= |q| <= q_max``.
+
+    Returns the residual sum of squares for each form, ``(len(ring_forms),)``. Its minimum is
+    the form whose rings line up with the spectrum's.
+    """
+    q = torch.sqrt(qxa.square() + qya.square())
+    q_min, q_max = frequency_band
+    band = (q >= q_min) & (q <= q_max)
+
+    # a few hundred least-squares solves of eight columns: float64 on the CPU is fast enough
+    y = amplitude_spectrum[band].detach().cpu().double()
+    q = q[band].cpu().double()
+    quadratic = (
+        torch.stack((qxa[band].square(), 2 * qxa[band] * qya[band], qya[band].square()), -1)
+        .cpu()
+        .double()
+    )
+    x = 2 * (q - q_min) / (q_max - q_min) - 1
+    smooth = torch.stack(
+        [torch.special.legendre_polynomial_p(x, n) for n in range(polynomial_order + 1)], -1
+    )
+
+    ring_forms = torch.as_tensor(ring_forms, dtype=torch.float64).reshape(-1, 2, 2)
+    residuals = torch.empty(len(ring_forms), dtype=torch.float64)
+    for index, form in enumerate(ring_forms):
+        chi = math.pi * wavelength * quadratic @ torch.stack((form[0, 0], form[0, 1], form[1, 1]))
+        design = torch.cat((smooth, smooth * torch.sin(chi).square()[:, None]), -1)
+        coefficients = torch.linalg.lstsq(design, y[:, None]).solution
+        residuals[index] = (y - (design @ coefficients)[:, 0]).square().sum()
+    return residuals
+
+
+def fit_thon_ring_scale(
+    amplitude_spectrum: torch.Tensor,
+    qxa: torch.Tensor,
+    qya: torch.Tensor,
+    wavelength: float,
+    form: torch.Tensor,
+    frequency_band: tuple[float, float],
+    scales: torch.Tensor,
+    polynomial_order: int = 3,
+) -> tuple[float, torch.Tensor, bool]:
+    """The scale ``m`` at which the rings of ``m * form`` fit an amplitude spectrum best.
+
+    The minimum of :func:`thon_ring_residuals` over the grid ``scales``, refined by a parabola
+    through it and its neighbours. Returns ``(m, residuals, inside)``, where ``inside`` is
+    ``False`` when the minimum lies at an end of the grid.
+    """
+    form = torch.as_tensor(form, dtype=torch.float64)
+    residuals = thon_ring_residuals(
+        amplitude_spectrum,
+        qxa,
+        qya,
+        wavelength,
+        scales[:, None, None] * form,
+        frequency_band,
+        polynomial_order,
+    )
+    index = int(torch.argmin(residuals))
+    scale = float(scales[index])
+    inside = 0 < index < len(scales) - 1
+    if inside:
+        left, mid, right = (float(r) for r in residuals[index - 1 : index + 2])
+        curvature = left - 2 * mid + right
+        if curvature > 0:
+            scale += 0.5 * (left - right) / curvature * float(scales[1] - scales[0])
+    return scale, residuals, inside
+
+
+def refine_thon_ring_form(
+    amplitude_spectrum: torch.Tensor,
+    qxa: torch.Tensor,
+    qya: torch.Tensor,
+    wavelength: float,
+    start: torch.Tensor,
+    frequency_band: tuple[float, float],
+    polynomial_order: int = 3,
+) -> torch.Tensor:
+    """The ``(2, 2)`` ring form near ``start`` whose rings fit an amplitude spectrum best.
+
+    Nelder-Mead over the three entries of the form, minimizing :func:`thon_ring_residuals`.
+    It starts at ``start`` with steps that turn the outermost ring by half a radian, so
+    ``start`` has to put each ring within about a quarter period of its place.
+    """
+    unit = 1 / (math.pi * wavelength * frequency_band[1] ** 2)
+    basis = unit * torch.tensor(
+        [[[1.0, 0.0], [0.0, 1.0]], [[1.0, 0.0], [0.0, -1.0]], [[0.0, 1.0], [1.0, 0.0]]],
+        dtype=torch.float64,
+    )
+    start = torch.as_tensor(start, dtype=torch.float64)
+
+    def form(p):
+        return start + torch.einsum("p,pij->ij", torch.as_tensor(p, dtype=torch.float64), basis)
+
+    def residual(p):
+        return float(
+            thon_ring_residuals(
+                amplitude_spectrum,
+                qxa,
+                qya,
+                wavelength,
+                form(p)[None],
+                frequency_band,
+                polynomial_order,
+            )[0]
+        )
+
+    norm = residual(np.zeros(3))
+    result = minimize(
+        lambda p: residual(p) / norm,
+        np.zeros(3),
+        method="Nelder-Mead",
+        options={
+            "initial_simplex": np.vstack((np.zeros(3), 0.5 * np.eye(3))),
+            "xatol": 1e-3,
+            "fatol": 1e-9,
+            "maxiter": 600,
+        },
+    )
+    return form(result.x)
+
+
+def ronchigram_neighbor_offsets(order: int) -> list[tuple[int, int]]:
+    """The scan offsets ``(di, dj)`` to every neighbour within ``order`` steps along each axis,
+    one of each pair ``+-(di, dj)``."""
+    offsets = [(0, dj) for dj in range(1, order + 1)]
+    offsets += [(di, dj) for di in range(1, order + 1) for dj in range(-order, order + 1)]
+    return offsets
+
+
+def fit_shadow_shift_matrix(
+    offsets: list[tuple[int, int]],
+    cross_spectra: np.ndarray,
+    overlap: np.ndarray,
+    exclude: float = 2.0,
+) -> np.ndarray:
+    """The shift of the shadow image per scan step, ``(2, 2)`` detector pixels, with a column
+    for each scan axis.
+
+    ``cross_spectra[n]`` is the scan average of ``conj(F(p)) F(p')`` over the pattern pairs at
+    scan offset ``offsets[n]``, on a grid padded enough that the correlations do not wrap, and
+    ``overlap`` is ``|F(w)|^2`` of the window ``w`` the patterns were cut with, divided by
+    ``sum w^2``. The starting point is the peak of the correlations at offsets ``(1, 0)`` and
+    ``(0, 1)`` more than ``exclude`` pixels from zero shift, since what does not move with the
+    probe correlates there. Nelder-Mead then maximizes the sum over all offsets of the
+    correlation at ``G s``, each divided by the overlap of the window with itself shifted by
+    ``G s``. Without that division the overlap, which falls with the shift, pulls the peaks
+    towards zero, by about 8% on the simulated scenes it was tried on.
+    """
+    shape = cross_spectra.shape[-2:]
+    freqs = [np.fft.fftfreq(n) for n in shape]
+    start = np.zeros((2, 2))
+    rows, cols = np.meshgrid(*(np.arange(n) - n // 2 for n in shape), indexing="ij")
+    for column, offset in enumerate([(1, 0), (0, 1)]):
+        correlation = np.fft.fftshift(np.fft.ifft2(cross_spectra[offsets.index(offset)]).real)
+        correlation[np.hypot(rows, cols) <= exclude] = -np.inf
+        peak = np.unravel_index(np.argmax(correlation), shape)
+        start[:, column] = (peak[0] - shape[0] // 2, peak[1] - shape[1] // 2)
+    steps = np.asarray(offsets, dtype=float)
+
+    def objective(g):
+        shifts = steps @ g.reshape(2, 2).T
+        rows = np.exp(2j * np.pi * freqs[0][None, :] * shifts[:, :1])
+        cols = np.exp(2j * np.pi * freqs[1][None, :] * shifts[:, 1:])
+        correlation = np.einsum("np,npq,nq->n", rows, cross_spectra, cols).real
+        window = np.einsum("np,pq,nq->n", rows, overlap, cols).real
+        return -float((correlation / np.maximum(window, 0.05 * overlap.real.sum())).sum())
+
+    result = minimize(
+        objective,
+        start.ravel(),
+        method="Nelder-Mead",
+        options={"xatol": 1e-4, "fatol": 1e-14, "maxiter": 4000, "maxfev": 8000},
+    )
+    return result.x.reshape(2, 2)
+
+
+def origin_shifted_spectrum(
+    offsets: list[tuple[int, int]], cross_spectra: np.ndarray, shift_matrix: np.ndarray
+) -> np.ndarray:
+    """The average of the cross-spectra with their correlation peaks moved to the origin.
+
+    This is the power spectrum of the shadow image without the shot-noise floor that a single
+    pattern's spectrum carries, since the noise of two patterns is independent (Lorenzen et
+    al., bioRxiv 2026, doi:10.64898/2026.11.20.768111, Fig. 3).
+    """
+    shape = cross_spectra.shape[-2:]
+    freqs = [np.fft.fftfreq(n) for n in shape]
+    spectrum = np.zeros(shape)
+    for offset, cross_spectrum in zip(offsets, cross_spectra):
+        shift = shift_matrix @ np.asarray(offset, dtype=float)
+        ramp = np.exp(2j * np.pi * (freqs[0][:, None] * shift[0] + freqs[1][None, :] * shift[1]))
+        spectrum += (cross_spectrum * ramp).real
+    return spectrum / len(offsets)
 
 
 def fit_aberrations_from_probe(
