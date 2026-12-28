@@ -10,24 +10,23 @@ of a pixel by evaluating the correlation on a finer grid around it
 from math import ceil, pi
 
 import torch.nn.functional as F
-from scipy.signal.windows import tukey
 from torch import (
     Tensor,
     arange,
     cat,
     exp,
-    get_default_dtype,
     hann_window,
     int32,
     sqrt,
     stack,
-    tensor,
     where,
     zeros,
     zeros_like,
 )
 from torch.fft import fft2, fftfreq, ifft2, ifftshift
-from torchvision.transforms import GaussianBlur
+
+from quantem.core.utils.filter import gaussian_filter_2d, gaussian_kernel_1d
+from quantem.diffractive_imaging.direct_ptycho_utils import create_edge_window
 
 
 def beam_centers(patterns: list[Tensor], blur: float | None) -> Tensor:
@@ -56,7 +55,7 @@ def diffraction_shifts(patterns: list[Tensor], border_taper: float, precision: f
     num_rows, num_cols = patterns[0].shape
     upsample_factor = round(1 / precision)
     with patterns[0].device:
-        window = tukey_window_2d((num_rows, num_cols), border_taper)
+        window = create_edge_window((num_rows, num_cols), border_taper, device=patterns[0].device)
         freq_row = fftfreq(num_rows)[:, None]
         freq_col = fftfreq(num_cols)
         shifts = zeros((len(patterns), 2))
@@ -197,7 +196,7 @@ def blend_shifted_images(images: Tensor, shifts: Tensor, edge_width: float) -> T
     padding = ceil(float(shifts.abs().max()) + edge_width) + 2
     inside = (slice(None), slice(padding, padding + num_rows), slice(padding, padding + num_cols))
     with images.device:
-        window = tukey_window_2d((num_rows, num_cols), edge_width)
+        window = create_edge_window((num_rows, num_cols), edge_width, device=images.device)
         weighted = zeros((num_images, num_rows + 2 * padding, num_cols + 2 * padding))
     weights = zeros_like(weighted)
     weighted[inside] = images * window
@@ -224,23 +223,12 @@ def edge_strength(image: Tensor, blur: float) -> Tensor:
 
 
 def gaussian_blur(images: Tensor, sigma: float) -> Tensor:
-    """Gaussian blur of standard deviation ``sigma`` px over the last two axes, kernel ``4 sigma + 1`` wide."""
-    kernel_size = 2 * int(2 * sigma) + 1
-    return GaussianBlur(kernel_size=[kernel_size, kernel_size], sigma=[sigma, sigma])(images)
+    """Gaussian blur of standard deviation ``sigma`` px over the last two axes of a stack.
 
-
-def tukey_window_2d(shape: tuple[int, int], border_width: float) -> Tensor:
-    """1 inside, a cosine fade over ``border_width`` px at each edge, on the current device.
-
-    Correlating images that end in a sharp border adds a strong false feature,
-    the frame itself; fading only the border removes it and keeps the interior
-    at full weight.
+    Applies quantem's ``gaussian_filter_2d`` (2 sigma kernel radius, zero padding) to each image.
     """
-    row_window, col_window = (
-        tensor(tukey(length, 2 * border_width / length), dtype=get_default_dtype())
-        for length in shape
-    )
-    return row_window[:, None] * col_window
+    kernel = gaussian_kernel_1d(sigma, num_sigmas=2.0).to(images)
+    return stack([gaussian_filter_2d(image, sigma, kernel) for image in images])
 
 
 def _peak(surface: Tensor) -> tuple[Tensor, Tensor]:
