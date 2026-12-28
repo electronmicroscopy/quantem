@@ -30,7 +30,8 @@ from ase import Atoms
 from ase.data import chemical_symbols
 
 from quantem.core.io.serialize import AutoSerialize
-from quantem.diffraction.rotations import qrotate, symmetry_quaternions
+from quantem.core.utils.rotations import qrotate
+from quantem.diffraction.crystal_rotations import symmetry_quaternions
 
 # unicode combining overline, applies to the preceding character
 _B = "\u0305"
@@ -364,7 +365,16 @@ class Crystal(AutoSerialize):
         pseudo_symmetry_intensity_tol: float = 0.05,
         verbose: bool = True,
     ):
-        self.atoms = atoms
+        # a copy without the ase Spacegroup object that ase's CIF reader and
+        # ase.spacegroup.crystal add: Crystal finds the space group itself
+        # (Crystal.spacegroup), so we keep only native data. Built from the
+        # arrays, since atoms.copy() sets an array shape, deprecated in NumPy.
+        self.atoms = Atoms(
+            numbers=atoms.numbers, positions=atoms.positions, cell=atoms.cell, pbc=atoms.pbc
+        )
+        for key, values in atoms.arrays.items():  # occupancy, tags, ...
+            self.atoms.arrays[key] = values.copy()
+        self.atoms.info = {k: v for k, v in atoms.info.items() if k != "spacegroup"}
         self.name = name if name is not None else atoms.get_chemical_formula()
         self._pseudo_symmetry_tol = pseudo_symmetry_tol
         self._pseudo_symmetry_intensity_tol = float(pseudo_symmetry_intensity_tol)
@@ -709,7 +719,7 @@ class Crystal(AutoSerialize):
         Returns the accepted quaternions and the worst mismatch among the
         operations that were tested.
         """
-        from quantem.diffraction.rotations import quat_to_matrix
+        from quantem.core.utils.rotations import quat_to_matrix
 
         hkl, inten = self._quick_intensities()
         lut = {tuple(h): i for i, h in enumerate(hkl.tolist())}
@@ -900,7 +910,7 @@ class Crystal(AutoSerialize):
         has no 3-corner wedge and libraries sample the full hemisphere.
         """
         if isinstance(self._wedge_cache, str):
-            from quantem.diffraction.rotations import fundamental_zone_axis_wedge
+            from quantem.diffraction.crystal_rotations import fundamental_zone_axis_wedge
 
             self._wedge_cache = fundamental_zone_axis_wedge(self.sym_quats_matching)
         return self._wedge_cache

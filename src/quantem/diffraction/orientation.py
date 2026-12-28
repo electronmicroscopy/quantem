@@ -17,7 +17,7 @@ The method:
    (conjugate FFT) tests inversion-related orientations at no library cost.
 4. Optionally refine the best zone axes on a finer local grid.
 
-Orientations are unit quaternions; see quantem.diffraction.rotations.
+Orientations are unit quaternions; see quantem.core.utils.rotations.
 """
 
 from __future__ import annotations
@@ -30,18 +30,17 @@ from tqdm import tqdm
 
 from quantem.core.datastructures.vector import Vector
 from quantem.core.io.serialize import AutoSerialize
-from quantem.core.utils.utils import electron_wavelength_angstrom, inherit
-from quantem.diffraction.crystal import Crystal
-from quantem.diffraction.rotations import (
+from quantem.core.utils.rotations import (
     misorientation_angle_deg,
     qconj,
     qmult,
     qnormalize,
     qrotate,
     quat_from_axis_angle,
-    quat_from_zone_axis,
-    sample_zone_axes,
 )
+from quantem.core.utils.utils import electron_wavelength_angstrom, inherit
+from quantem.diffraction.crystal import Crystal
+from quantem.diffraction.crystal_rotations import quat_from_zone_axis, sample_zone_axes
 
 
 def position_mask(positions, shape: tuple[int, int]) -> torch.Tensor:
@@ -113,6 +112,70 @@ def scan_scalebar(metadata: dict) -> dict | None:
     if not np.isfinite(step) or step <= 0 or units.lower() in ("pixels", "px", "pixel"):
         return None
     return {"sampling": step, "units": units}
+
+
+def with_scan_calibration(scalebar, calibration: dict | None):
+    """Fill a requested scale bar's sampling and units from the scan.
+
+    Parameters
+    ----------
+    scalebar : bool | "auto" | dict | ScalebarConfig | None
+        The scale bar asked for. True and "auto" mean the scan calibration
+        as it stands; a dict or ScalebarConfig that does not set its own
+        sampling and units takes them from `calibration`. None or False
+        draws no bar.
+    calibration : dict | None
+        :func:`scan_scalebar` of the scan, or None when it was never
+        calibrated.
+
+    Returns
+    -------
+    bool | dict | ScalebarConfig | None
+        A scale bar any quantem plot accepts, or None for no bar.
+
+    Raises
+    ------
+    ValueError
+        If `scalebar` is an unknown string.
+
+    Warns
+    -----
+    UserWarning
+        When a scale bar is asked for on an uncalibrated scan without its own
+        sampling and units: it is drawn in pixels, and any `display_units`
+        is dropped.
+    """
+    from dataclasses import replace
+
+    from quantem.core.visualization.visualization_utils import (
+        _fill_scalebar_calibration,
+        _resolve_scalebar,
+        _scalebar_display_units,
+        _scalebar_lacks_calibration,
+        _warn_from_caller,
+    )
+
+    if isinstance(scalebar, str):
+        if scalebar != "auto":
+            raise ValueError(
+                f"scalebar must be 'auto', True, a dict or a ScalebarConfig, got {scalebar!r}"
+            )
+        scalebar = True
+    if calibration is not None:
+        return _fill_scalebar_calibration(scalebar, calibration["sampling"], calibration["units"])
+    if scalebar is True:
+        return None
+    if _scalebar_lacks_calibration(scalebar):
+        display_units = _scalebar_display_units(scalebar)
+        dropped = f"; display_units={display_units!r} is ignored" if display_units else ""
+        _warn_from_caller(
+            f"This scan has no length calibration, so the scale bar is drawn in pixels"
+            f"{dropped}. Set dataset.sampling and dataset.units before detecting the "
+            "Bragg disks, or give 'sampling' and 'units' in the scale bar."
+        )
+        if display_units:
+            scalebar = replace(_resolve_scalebar(scalebar), display_units=None)
+    return scalebar
 
 
 def smooth_quaternions(
@@ -542,7 +605,7 @@ class OrientationMap(AutoSerialize):
         # side, and a one-sided correlation centroid would drag it inward;
         # the symmetry images of the grid across the boundary restore the
         # missing side.
-        from quantem.diffraction.rotations import quat_to_matrix
+        from quantem.core.utils.rotations import quat_to_matrix
 
         Rs = quat_to_matrix(crystal.sym_quats_matching)
         images = torch.einsum("sij,zj->szi", Rs, za)
@@ -689,7 +752,7 @@ class OrientationMap(AutoSerialize):
         step_deg: float,
     ) -> torch.Tensor:
         """Zone-axis sampling requested by build_plan, (Z, 3) Cartesian."""
-        from quantem.diffraction.rotations import sample_zone_axis_cap
+        from quantem.diffraction.crystal_rotations import sample_zone_axis_cap
 
         crystal = self.crystal
 
@@ -2079,7 +2142,7 @@ class OrientationMap(AutoSerialize):
         power_env: float = 0.25,
     ) -> None:
         """Chunk-vectorized in-plane + envelope refinement of the active positions."""
-        from quantem.diffraction.rotations import quat_to_matrix
+        from quantem.core.utils.rotations import quat_to_matrix
 
         peaks = self.peaks
         R, C, M = self.quats.shape[:3]
@@ -2677,8 +2740,14 @@ class OrientationMap(AutoSerialize):
     ) -> torch.Tensor:
         """In-plane angle of the crystal a-axis at every position (degrees).
 
-        The angle of the projected crystal [100] Cartesian axis, measured
-        from the scan column axis toward the row axis.
+        The angle of the projected crystal [100] Cartesian axis,
+        ``atan2(a_col, a_row)``, measured from the scan row axis toward the
+        column axis. This is the sense of a right-handed rotation about the
+        beam, so an orientation built with
+        ``quat_from_zone_axis(zone, in_plane_deg=t)`` reads ``t`` for a
+        zone axis along the crystal z axis, and it is the in-plane angle
+        convention of the calibration and of
+        :class:`~quantem.diffraction.SystematicRowMap`.
 
         `mod_deg` wraps the angle, which is what makes the map continuous
         where the in-plane orientation is not uniquely indexable. The default
@@ -2691,12 +2760,12 @@ class OrientationMap(AutoSerialize):
         between two variants no zero-layer pattern can separate. A float
         wraps everywhere by that value, and None returns the full range.
         """
-        from quantem.diffraction.rotations import quat_to_matrix
+        from quantem.core.utils.rotations import quat_to_matrix
 
         assert self.quats is not None
         R = quat_to_matrix(self.quats[..., match, :])
         a_lab = R[..., :, 0]  # crystal x-axis in the lab frame
-        ang = torch.rad2deg(torch.atan2(a_lab[..., 0], a_lab[..., 1]))
+        ang = torch.rad2deg(torch.atan2(a_lab[..., 1], a_lab[..., 0]))
         if isinstance(mod_deg, str):
             if mod_deg != "auto":
                 raise ValueError('mod_deg must be a number, None, or "auto"')
@@ -2732,6 +2801,15 @@ class OrientationMap(AutoSerialize):
         md = self.metadata.get("peaks", {}) or {}
         return scan_scalebar(md)
 
+    def _scalebar_with_calibration(self, scalebar):
+        """Fill a requested scale bar's sampling and units from the scan.
+
+        A dict, ScalebarConfig or True that does not set its own sampling
+        and units takes them from :attr:`scan_scalebar`; see
+        :func:`with_scan_calibration`.
+        """
+        return with_scan_calibration(scalebar, self.scan_scalebar)
+
     def plot_orientation(self, direction: str = "z", match: int = 0, **kwargs):
         """IPF-colored orientation map with the color wedge beside it.
 
@@ -2756,7 +2834,7 @@ class OrientationMap(AutoSerialize):
         """
         from quantem.diffraction.orientation_visualization import plot_orientation_map
 
-        kwargs.setdefault("scalebar", self.scan_scalebar)
+        kwargs["scalebar"] = self._scalebar_with_calibration(kwargs.get("scalebar", True))
         return plot_orientation_map(
             self, direction=direction, match=match, **self._default_mask(kwargs)
         )
@@ -2804,7 +2882,7 @@ class OrientationMap(AutoSerialize):
         """
         from quantem.diffraction.orientation_visualization import plot_cluster_map
 
-        kwargs.setdefault("scalebar", self.scan_scalebar)
+        kwargs["scalebar"] = self._scalebar_with_calibration(kwargs.get("scalebar", True))
         return plot_cluster_map(self, clusters, **kwargs)
 
     def plot_cluster_pole_figure(self, clusters: dict, pole=(0, 0, 1), **kwargs):
