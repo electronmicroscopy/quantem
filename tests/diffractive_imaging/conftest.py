@@ -349,17 +349,18 @@ def white_noise_object_2D(n: int = CTF_N, phi0: float = 1.0, seed: int = 0) -> n
     return np.fft.ifft2(np.exp(2j * np.pi * arr) * phi0).real
 
 
-def _ctf_grids():
-    kx = ky = np.fft.fftfreq(CTF_N, CTF_SAMPLING)
+def _ctf_grids(n: int = CTF_N):
+    kx = ky = np.fft.fftfreq(n, CTF_SAMPLING)
     k2 = kx[:, None] ** 2 + ky[None, :] ** 2
     phi = np.arctan2(ky[None, :], kx[:, None])
-    aperture = np.clip((CTF_K_PROBE - np.sqrt(k2)) / CTF_RECIPROCAL_SAMPLING + 0.5, 0, 1)
+    aperture = np.clip((CTF_K_PROBE - np.sqrt(k2)) * n * CTF_SAMPLING + 0.5, 0, 1)
     return k2, phi, aperture
 
 
-def ctf_probe(aberrations: dict = CTF_ABERRATIONS):
-    """``(chi, probe_array)`` for the soft-aperture probe used by the CTF harness."""
-    k2, phi, aperture = _ctf_grids()
+def ctf_probe(aberrations: dict = CTF_ABERRATIONS, n: int = CTF_N):
+    """``(chi, probe_array)`` for the soft-aperture probe used by the CTF harness, on an
+    ``n``-pixel window."""
+    k2, phi, aperture = _ctf_grids(n)
     wavelength = electron_wavelength_angstrom(PROBE_ENERGY)
 
     chi = k2 * wavelength * np.pi * aberrations.get("C10", 0.0)
@@ -372,7 +373,7 @@ def ctf_probe(aberrations: dict = CTF_ABERRATIONS):
     )
     probe_fourier = aperture * np.exp(-1j * chi)
     probe_fourier /= np.sqrt(np.sum(np.abs(probe_fourier) ** 2))
-    return chi, np.fft.ifft2(probe_fourier) * CTF_N
+    return chi, np.fft.ifft2(probe_fourier) * n
 
 
 def analytical_parallax_ctf(chi: np.ndarray):
@@ -412,15 +413,18 @@ def ctf_jittered_positions(amplitude_scan_px: float, seed: int = 1) -> np.ndarra
 
 
 def ctf_simulate(complex_obj: np.ndarray, probe: np.ndarray, positions_px: np.ndarray):
-    """``(N_pos, n, n)`` intensities, using the Fourier shift theorem off-lattice."""
-    n = CTF_N
+    """``(N_pos, n, n)`` intensities, using the Fourier shift theorem off-lattice.
+
+    On the lattice the object may be larger than the probe window, and wraps at its own size.
+    """
+    n = probe.shape[0]
     if np.allclose(positions_px, np.round(positions_px)):
         x0 = np.round(positions_px[:, 0]).astype(int)
         y0 = np.round(positions_px[:, 1]).astype(int)
         idx = np.fft.fftfreq(n, d=1 / n).astype(int)
         patches = complex_obj[
-            (x0[:, None, None] + idx[None, :, None]) % n,
-            (y0[:, None, None] + idx[None, None, :]) % n,
+            (x0[:, None, None] + idx[None, :, None]) % complex_obj.shape[0],
+            (y0[:, None, None] + idx[None, None, :]) % complex_obj.shape[1],
         ]
     else:
         fx = fy = np.fft.fftfreq(n)
