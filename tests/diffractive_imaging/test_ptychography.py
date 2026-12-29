@@ -365,9 +365,10 @@ class TestPtychographySaveLoadRoundtrip:
         )
 
 
-def test_default_save_keeps_learned_positions(tmp_path):
-    """A save without the raw data reloads it from its file and keeps the learned scan
-    positions, with the optimizer and scheduler learning them."""
+def test_default_save_resumes_training(tmp_path):
+    """A save without the raw data reloads it from its file, and training resumed from
+    the save matches training that never stopped: the learned scan positions, the model
+    parameters, the optimizer states and the schedulers are all restored."""
     pdset, _, probe = inr_synthetic_dataset(raw_path=tmp_path / "raw.zip")
     pdset.learn_scan_positions = True
     ptycho, _ = inr_ptychography(
@@ -383,19 +384,32 @@ def test_default_save_keeps_learned_positions(tmp_path):
         reset=True,
         optimizer_params={
             "object": OptimizerParams.Adam(lr=1e-2),
+            "probe": OptimizerParams.Adam(lr=1e-3),
             "dataset": OptimizerParams.Adam(lr=1e-2),
         },
-        scheduler_params={"dataset": SchedulerParams.Exponential(gamma=0.9)},
+        # schedulers whose learning rate depends on their epoch, unlike Exponential
+        scheduler_params={
+            "object": SchedulerParams.CosineAnnealing(T_max=10),
+            "dataset": SchedulerParams.Linear(total_iters=10),
+        },
         batch_size=48,
+        device="cpu",
+    )
+    assert not torch.equal(ptycho.dset.scan_positions_px.detach().cpu(), initial), (
+        "the positions were not learned"
     )
     ptycho.save(str(tmp_path / "ptycho.zip"))
     loaded = Ptychography.from_file(tmp_path / "ptycho.zip", verbose=False)
 
-    positions = ptycho.dset.scan_positions_px.detach().cpu()
-    assert not torch.equal(positions, initial), "the positions were not learned"
-    assert torch.equal(loaded.dset.scan_positions_px.detach().cpu(), positions)
-    saved = ptycho.optimizers["dataset"].state_dict()["state"]
-    restored = loaded.optimizers["dataset"].state_dict()["state"]
-    for i in saved:
-        assert torch.equal(restored[i]["exp_avg_sq"].cpu(), saved[i]["exp_avg_sq"].cpu()), i
-    assert loaded.schedulers["dataset"].last_epoch == ptycho.schedulers["dataset"].last_epoch
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)  # multithreaded CPU reductions are not bitwise reproducible
+    try:
+        for p in (ptycho, loaded):
+            p.reconstruct(num_iters=2, batch_size=48, device="cpu")
+    finally:
+        torch.set_num_threads(threads)
+    assert loaded._iter_losses == ptycho._iter_losses
+    for name in ("obj_model", "probe_model", "dset"):
+        expected = getattr(ptycho, name).state_dict()
+        for key, value in getattr(loaded, name).state_dict().items():
+            assert torch.equal(value, expected[key]), f"{name}.{key}"
