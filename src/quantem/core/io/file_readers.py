@@ -1,5 +1,5 @@
 import importlib
-from os import PathLike
+from os import PathLike, fspath
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +80,19 @@ def _rsciio_reader(file_path: str | PathLike, file_type: str | None = None):
     """
     plugin = _resolve_rsciio_plugin(file_path, file_type)
     return plugin, importlib.import_module(plugin).file_reader
+
+
+def _native_array(array) -> np.ndarray:
+    """
+    Return an imported array as numpy, in native byte order and without negative strides.
+
+    Torch rejects both, and RosettaSciIO can return them: Quantum Detectors MIB data
+    is read as a big-endian view with the detector y axis flipped.
+    """
+    array = np.asarray(array)
+    if array.dtype.isnative and min(array.strides, default=0) >= 0:
+        return array
+    return np.ascontiguousarray(array, dtype=array.dtype.newbyteorder("="))
 
 
 def _print_available_datasets(data_list):
@@ -259,7 +272,8 @@ def read_4dstem(
     name_override = kwargs.pop("name", None)
 
     plugin, file_reader = _rsciio_reader(file_path, file_type)
-    data_list = file_reader(file_path, **kwargs)
+    # fspath: some readers (e.g. quantumdetector) accept str but not Path
+    data_list = file_reader(fspath(file_path), **kwargs)
 
     if not data_list:
         raise ValueError(f"No datasets returned by {plugin} for '{file_path}'")
@@ -368,7 +382,7 @@ def read_4dstem(
         else ["pixels" if ax["units"] == "1" else ax["units"] for ax in imported_axes]
     )
 
-    array = imported_data["data"]
+    array = _native_array(imported_data["data"])
     if hot_pixel_filter:
         from quantem.core.utils.filter import filter_hot_pixels
 
@@ -386,14 +400,17 @@ def read_4dstem(
 
 
 def read_3d_spectroscopy(
-    file_path: str, file_type: str, data_type: str, dataset_index: int | None = None
+    file_path: str | PathLike,
+    file_type: str,
+    data_type: str,
+    dataset_index: int | None = None,
 ) -> Dataset3dspectroscopy:
     """
     File reader for 3D spectroscopy data
 
     Parameters
     ----------
-    file_path: str
+    file_path: str | PathLike
         Path to data
     file_type: str
         The type of file reader needed. See rosettasciio for supported formats
@@ -407,7 +424,7 @@ def read_3d_spectroscopy(
     data_type_normalized = str(data_type).upper()
 
     plugin, file_reader = _rsciio_reader(file_path, file_type)
-    data_list = file_reader(file_path)
+    data_list = file_reader(fspath(file_path))
 
     # If specific index provided, use it
     if dataset_index is not None:
@@ -438,7 +455,9 @@ def read_3d_spectroscopy(
     # DigitalMicrograph spectrum images are reordered so that axis 0 moves last.
     is_dm = plugin == "rsciio.digitalmicrograph"
     axis_order = (1, 2, 0) if is_dm else (0, 1, 2)
-    array = imported_data["data"].transpose(axis_order) if is_dm else imported_data["data"]
+    array = _native_array(imported_data["data"])
+    if is_dm:
+        array = array.transpose(axis_order)
     ordered_axes = [imported_axes[idx] for idx in axis_order]
     sampling = [ax.get("scale", 1) for ax in ordered_axes]
     origin = [ax.get("offset", 0) for ax in ordered_axes]
@@ -490,10 +509,10 @@ def read_2d(
     Dataset
     """
     _, file_reader = _rsciio_reader(file_path, file_type)
-    imported_data = file_reader(file_path)[0]
+    imported_data = file_reader(fspath(file_path))[0]
 
     dataset = Dataset2d.from_array(
-        array=imported_data["data"],
+        array=_native_array(imported_data["data"]),
         sampling=[
             imported_data["axes"][0]["scale"],
             imported_data["axes"][1]["scale"],
