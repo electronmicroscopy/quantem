@@ -2815,9 +2815,13 @@ class TestCorrelation:
             lambda self, *a: placed.append(1) or numerator(self, *a),
         )
         windows = to_numpy(montage.reconstruct(**kwargs).obj)[64:128, 64:128]
+        single = montage.reconstruct(dtype=torch.float32, **kwargs).obj
+        assert montage._correlation_gram_cache["gram"].dtype == torch.float32
         monkeypatch.setattr(montage_module, "_CORRELATION_WINDOW_EDGE", 0.0)
         lattice = to_numpy(montage.reconstruct(**kwargs).obj)[64:128, 64:128]
-        assert len(placed) == 1
+        assert len(placed) == 2
+        # float32 loses digits to the cancellation of a weak object's two correlations
+        assert _relative_error(to_numpy(single)[64:128, 64:128], windows) < 1e-3
         error = np.sqrt(np.mean((windows - lattice) ** 2) / np.mean(lattice**2))
         assert error < 5e-3
 

@@ -1990,6 +1990,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         slice_mode="sectioned",
         gram_weighting="uniform",
         gram_tolerance=0.0,
+        dtype=None,
     ):
         """
         Accumulate the canvas and apply the post-hoc Fourier filters.
@@ -2214,6 +2215,11 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             it out within a few detector pixels: at ``3e-3`` the Gram of a structured X-ray zone
             plate takes a small fraction of the time, and the image moves by 1e-4 of its rms. A
             smooth probe needs most of it, and keeps it.
+        dtype : torch.dtype, optional
+            The precision of ``convolution_mode="correlation"``, ``torch.float32`` or
+            ``torch.float64``. Defaults to the widest the device has. A weak object needs float64
+            for errors below 1e-4. ``torch.float32`` is enough otherwise, takes half the memory,
+            and on two X-ray scans was 1.3 and 2.2 times faster on an NVIDIA A40.
 
         Returns
         -------
@@ -2344,6 +2350,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
                 patch_margin=patch_margin,
                 weighted=weighted,
                 gram_tolerance=gram_tolerance,
+                dtype=dtype,
             )
             self._canvas_shape = canvas_shape
             self._canvas_origin_px = canvas_origin
@@ -2984,6 +2991,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         patch_margin=_CORRELATION_PATCH_MARGIN,
         gram_weighting="uniform",
         gram_tolerance=0.0,
+        dtype=None,
     ):
         """Build the Gram ``reconstruct(convolution_mode="correlation")`` needs, and cache it.
 
@@ -2997,7 +3005,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
 
         Parameters
         ----------
-        upsampling_factor, obj_origin, obj_fov, bf_mask, override_aberration_coefs, override_rotation_angle, boundary, pad_px, probe_oversample, patch_margin, gram_weighting, gram_tolerance
+        upsampling_factor, obj_origin, obj_fov, bf_mask, override_aberration_coefs, override_rotation_angle, boundary, pad_px, probe_oversample, patch_margin, gram_weighting, gram_tolerance, dtype
             As for :meth:`reconstruct`.
 
         Returns
@@ -3030,6 +3038,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             patch_margin=patch_margin,
             weighted=self._weights_the_gram(gram_weighting),
             gram_tolerance=gram_tolerance,
+            dtype=dtype,
         )
         return self
 
@@ -3065,6 +3074,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         patch_margin=_CORRELATION_PATCH_MARGIN,
         weighted=False,
         gram_tolerance=0.0,
+        dtype=None,
     ):
         """``(obj, bf_weights)`` for OBF, summed over scan positions rather than detector pixels.
 
@@ -3145,6 +3155,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             patch_margin=patch_margin,
             weighted=weighted,
             gram_tolerance=gram_tolerance,
+            dtype=dtype,
         )
         refined_modes = setup.pop("refined_modes")
         real_dtype, complex_dtype = setup["real_dtype"], setup["complex_dtype"]
@@ -3424,6 +3435,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         patch_margin=_CORRELATION_PATCH_MARGIN,
         weighted=False,
         gram_tolerance=0.0,
+        dtype=None,
     ):
         """The probe, the canvas layout and the Gram the correlation route works with.
 
@@ -3443,10 +3455,13 @@ class DirectPtychographyMontage(DirectPtychographyBase):
                 "`source_size`; describe the incoherence with probe modes instead."
             )
 
-        real_dtype = preferred_float_dtype(self.device)
-        # the device's own precision throughout: the numerator's A and B are full correlations
-        # whose difference is the weak signal, so complex64 loses digits to the cancellation the
-        # FFT route, subtracting per (k, q), does not suffer (1e-4 against 2e-5 on a weak object)
+        real_dtype = preferred_float_dtype(self.device) if dtype is None else dtype
+        if real_dtype not in (torch.float32, torch.float64):
+            raise ValueError(f"`dtype` must be torch.float32 or torch.float64, got {dtype!r}")
+        # by default the device's own precision throughout: the numerator's A and B are full
+        # correlations whose difference is the weak signal, so complex64 loses digits to the
+        # cancellation the FFT route, subtracting per (k, q), does not suffer (1e-4 against 2e-5
+        # on a weak object)
         complex_dtype = torch.complex128 if real_dtype == torch.float64 else torch.complex64
         upsampled = np.asarray(self.scan_sampling, dtype=np.float64) / upsampling_factor
         detector_step = 1 / (np.asarray(self.gpts) * np.asarray(self.sampling, dtype=np.float64))
@@ -3490,6 +3505,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             probe_oversample,
             weighted,
             gram_tolerance,
+            real_dtype,
         )
         gram = self._cached_correlation_gram(key, bf)
         canvas_lags = tuple(int(n) // 2 // int(m) + 1 for n, m in zip(inner_shape, multiples))
@@ -3872,6 +3888,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         probe_oversample,
         weighted,
         gram_tolerance,
+        dtype,
     ):
         return (
             self.fourier_probe,
@@ -3886,6 +3903,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             str(self.device),
             bool(weighted),
             float(gram_tolerance),
+            str(dtype),
         )
 
     def _cached_correlation_gram(self, key, bf):
