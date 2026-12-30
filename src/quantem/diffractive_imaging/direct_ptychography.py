@@ -1846,6 +1846,12 @@ class DirectPtychography(DirectPtychographyBase):
         """
         Compute two half-set reconstructions using alternating BF pixels (checkerboard pattern).
 
+        The halves have independent shot noise, but the same scan positions, so whatever the
+        scan aliases into the image is common to both. Their Fourier ring correlation estimates
+        the signal-to-noise ratio where dose is the limit. On a sparse scan, as in most X-ray
+        ptychography, aliasing is the limit and it overestimates by orders of magnitude: split
+        the scan positions instead.
+
         Returns
         -------
         halfset_1 : torch.Tensor
