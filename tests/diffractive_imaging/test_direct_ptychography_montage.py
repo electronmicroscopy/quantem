@@ -2639,6 +2639,8 @@ def mixed_pair():
             np.sqrt(0.5) * library_probe_fourier(dict(ML_ABERRATIONS, C10=80.0)),
         ]
     )
+    # unevenly lit, as a measured probe is, so that `gram_weighting` has something to weight
+    modes[1] *= 1 + 0.8 * np.cos(2 * np.pi * np.fft.fftfreq(modes.shape[-1]) * 6)
     noise = 0.02 * white_noise_object_2D(n=64, phi0=1.0)
     dataset = thin_layer_4dstem([noise + 0.5j * noise[::-1]], [0.0], probe_modes=modes)
     probe = FourierProbe.from_array(
@@ -2711,6 +2713,14 @@ class TestCorrelation:
             again = to_numpy(montage.reconstruct(convolution_mode="correlation", **kwargs).obj)
             assert montage._correlation_gram_cache["gram"] is gram, name
             np.testing.assert_array_equal(again, obj, err_msg=name)
+
+            # weighted by 1 / |psi(k)|^2, which moves the image of the unevenly lit probe
+            kwargs["gram_weighting"] = "inverse_intensity"
+            expected = to_numpy(montage.reconstruct(convolution_mode="fft", **kwargs).obj)
+            weighted = to_numpy(montage.reconstruct(convolution_mode="correlation", **kwargs).obj)
+            assert _relative_error(weighted, expected) < 1e-4, name
+            if name == "two-mode array probe":
+                assert _relative_error(weighted, obj) > 1e-2, name
 
     def test_a_rotated_detector(self, complex_pair):
         """The canvas leaves a probe field of view empty around the scan, so that neither

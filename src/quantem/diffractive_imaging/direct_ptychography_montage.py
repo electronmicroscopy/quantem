@@ -1983,6 +1983,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         prior=None,
         noise_variance=None,
         slice_mode="sectioned",
+        gram_weighting="uniform",
     ):
         """
         Accumulate the canvas and apply the post-hoc Fourier filters.
@@ -2191,6 +2192,14 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             but ``"icom"`` and on either route. ``"joint"`` solves for the slices together at
             each frequency, ``"obf"`` and ``"wiener"`` only, with ``convolution_mode="fft"``.
             See ``DirectPtychography.reconstruct``.
+        gram_weighting : {"uniform", "inverse_intensity"}
+            What single-column ``"obf"`` divides by. ``"uniform"``, the default, is the square
+            root of ``sum_k |c_k(q)|^2``, which leaves white noise when the bright field is
+            evenly lit. ``"inverse_intensity"`` weights each pixel by ``1 / |psi(k)|^2``,
+            relative to the brightest one, which leaves white noise for any probe: the frames
+            are normalized by their mean, so a pixel's shot noise has variance ``1 / |psi(k)|^2``.
+            The two are the same for a flat aperture, and differ for a measured X-ray probe,
+            whose intensity varies severalfold. Several columns are always weighted.
 
         Returns
         -------
@@ -2243,6 +2252,9 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             self._require_analytic_probe("The parallax kernel", aberration_coefs)
         self._validate_reconstruction_mode(kernel, obj_type, num_slices)
         self._validate_prior(kernel, prior, noise_variance)
+        weighted = self._weights_the_gram(gram_weighting)
+        if weighted and kernel != "obf":
+            raise ValueError(f"`gram_weighting` applies to the 'obf' kernel only, got {kernel!r}.")
         if ridge is None:
             ridge = EIGENVALUE_FLOOR
         complex_obj = obj_type == "complex"
@@ -2316,6 +2328,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
                 ridge=ridge,
                 probe_oversample=probe_oversample,
                 patch_margin=patch_margin,
+                weighted=weighted,
             )
             self._canvas_shape = canvas_shape
             self._canvas_origin_px = canvas_origin
@@ -2454,7 +2467,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
                 # only the sums something reads: SSB's own without the residual, the normal
                 # equations for the solved kernels, and the residual's when it is asked for or
                 # a noise estimate needs it
-                if compute_variance or kernel == "wiener" or prior is not None:
+                if compute_variance or kernel == "wiener" or prior is not None or weighted:
                     accumulate = "residual"
                 else:
                     accumulate = "kernel" if kernel == "ssb" else "normal"
@@ -2749,6 +2762,8 @@ class DirectPtychographyMontage(DirectPtychographyBase):
                 "peak_intensity": peak_amplitude**2,
                 "upsampling_factor": upsampling_factor,
             }
+            if weighted and "residual_gram" in sums:
+                sums["gram"] = sums["residual_gram"]
             phase_q, amplitude_q = self._fourier_channels(
                 channel_ctx,
                 sums,
@@ -2952,6 +2967,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         pad_px=None,
         probe_oversample=8,
         patch_margin=_CORRELATION_PATCH_MARGIN,
+        gram_weighting="uniform",
     ):
         """Build the Gram ``reconstruct(convolution_mode="correlation")`` needs, and cache it.
 
@@ -2965,7 +2981,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
 
         Parameters
         ----------
-        upsampling_factor, obj_origin, obj_fov, bf_mask, override_aberration_coefs, override_rotation_angle, boundary, pad_px, probe_oversample, patch_margin
+        upsampling_factor, obj_origin, obj_fov, bf_mask, override_aberration_coefs, override_rotation_angle, boundary, pad_px, probe_oversample, patch_margin, gram_weighting
             As for :meth:`reconstruct`.
 
         Returns
@@ -2996,8 +3012,18 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             coords_base=geometry["coords_base"],
             probe_oversample=probe_oversample,
             patch_margin=patch_margin,
+            weighted=self._weights_the_gram(gram_weighting),
         )
         return self
+
+    @staticmethod
+    def _weights_the_gram(gram_weighting) -> bool:
+        """Whether ``gram_weighting`` asks for the inverse-intensity weight."""
+        if gram_weighting not in ("uniform", "inverse_intensity"):
+            raise ValueError(
+                f"`gram_weighting` must be 'uniform' or 'inverse_intensity', got {gram_weighting!r}"
+            )
+        return gram_weighting == "inverse_intensity"
 
     # ------------------------------------------------------------------
     # correlation route
@@ -3020,6 +3046,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         ridge,
         probe_oversample,
         patch_margin=_CORRELATION_PATCH_MARGIN,
+        weighted=False,
     ):
         """``(obj, bf_weights)`` for OBF, summed over scan positions rather than detector pixels.
 
@@ -3089,6 +3116,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             coords_base=coords_base,
             probe_oversample=probe_oversample,
             patch_margin=patch_margin,
+            weighted=weighted,
         )
         refined_modes = setup.pop("refined_modes")
         real_dtype, complex_dtype = setup["real_dtype"], setup["complex_dtype"]
@@ -3236,6 +3264,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         coords_base,
         probe_oversample,
         patch_margin=_CORRELATION_PATCH_MARGIN,
+        weighted=False,
     ):
         """The probe, the canvas layout and the Gram the correlation route works with.
 
@@ -3286,7 +3315,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
 
         # the Gram on the canvas's own lattice, exactly
         key = self._correlation_gram_key(
-            aberration_coefs, rotation_angle, inner_shape, grid_step, probe_oversample
+            aberration_coefs, rotation_angle, inner_shape, grid_step, probe_oversample, weighted
         )
         gram = self._cached_correlation_gram(key, bf)
         canvas_lags = tuple(int(n) // 2 // int(m) + 1 for n, m in zip(inner_shape, multiples))
@@ -3294,7 +3323,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             gram_refined, gram_modes = refined_modes(multiples)
             operands = self._lattice_operands(gram_modes, multiples, inner_shape, canvas_lags)
             gram = self._correlation_gram(
-                bf, gram_refined, operands, inner_shape, grid_step, real_dtype
+                bf, gram_refined, operands, inner_shape, grid_step, real_dtype, weighted
             )
             self._correlation_gram_cache = {
                 "key": key,
@@ -3648,7 +3677,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         return out
 
     def _correlation_gram_key(
-        self, aberration_coefs, rotation_angle, grid_shape, grid_step, probe_oversample
+        self, aberration_coefs, rotation_angle, grid_shape, grid_step, probe_oversample, weighted
     ):
         return (
             self.fourier_probe,
@@ -3661,6 +3690,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             # an array probe read off its lattice is refined this many times first
             int(probe_oversample),
             str(self.device),
+            bool(weighted),
         )
 
     def _cached_correlation_gram(self, key, bf):
@@ -3678,8 +3708,13 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             return cached["gram"]
         return None
 
-    def _correlation_gram(self, bf, refined, operands, grid_shape, grid_step, dtype):
+    def _correlation_gram(
+        self, bf, refined, operands, grid_shape, grid_step, dtype, weighted=False
+    ):
         """``sum_k |c_k(q)|^2`` on a grid whose lattice the sub-lattices of ``operands`` cover.
+
+        With ``weighted`` each pixel's term is divided by ``|psi(k)|^2``, relative to the
+        brightest pixel, as the FFT route's ``residual_gram`` is.
 
         ``|c|^2 = |t-|^2 + |t+|^2 - 2 Re(t- t+*)``. The first two terms summed over ``k`` are
         autocorrelations of ``psi_m psi_n*``, one FFT pair each. The cross term
@@ -3702,12 +3737,25 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         sublattices = operands["sublattices"]
         # the direct terms, as autocorrelations summed over mode pairs in the Fourier domain
         num_modes = psi.shape[0]
+        support = _probe_support(psi)
+        weight = torch.ones_like(psi[0].real)
+        if weighted:
+            # only over the bright field: a pixel in the probe's faint rim, which the sum leaves
+            # out, would otherwise count as much here as any other
+            intensity = psi.abs().square().sum(0)
+            bright = torch.zeros_like(support)
+            bright[
+                torch.as_tensor(signed_index(self.gpts[0]), device=self.device)[bf.bf_inds_i],
+                torch.as_tensor(signed_index(self.gpts[1]), device=self.device)[bf.bf_inds_j],
+            ] = True
+            bright &= support
+            weight = torch.where(bright, intensity[bright].max() / intensity, 0)
         minus = {s: 0 for s in sublattices}
         plus = {s: 0 for s in sublattices}
         for a in range(num_modes):
             for b in range(num_modes):
-                u0 = torch.fft.fft2((psi[a] * psi[b].conj()).conj())
-                v0 = torch.fft.fft2(psi[a] * psi[b].conj())
+                v0 = torch.fft.fft2(weight * psi[a] * psi[b].conj())
+                u0 = torch.fft.fft2((weight * psi[a] * psi[b].conj()).conj())
                 for s in sublattices:
                     us = shifted[-1][s][a] * shifted[-1][s][b].conj()
                     ws = shifted[1][s][a] * shifted[1][s][b].conj()
@@ -3721,7 +3769,6 @@ class DirectPtychographyMontage(DirectPtychographyBase):
 
         # the cross term, per detector pixel, where it can live
         kxa, kya, _, _ = self._return_k_grid(0.0)
-        support = _probe_support(psi)
         signed_rows = torch.as_tensor(signed_index(self.gpts[0]), device=self.device)
         signed_cols = torch.as_tensor(signed_index(self.gpts[1]), device=self.device)
         padded = psi.shape[-2:]
@@ -3743,13 +3790,17 @@ class DirectPtychographyMontage(DirectPtychographyBase):
                 qx[computed],
                 qy[computed],
             )
+            bf_weight = weight[
+                signed_rows[bf.bf_inds_i] % padded[0], signed_cols[bf.bf_inds_j] % padded[1]
+            ]
             exact = torch.zeros(int(computed.sum()), device=self.device, dtype=dtype)
             batch = max(1, _GRAM_POINTS_PER_BATCH // int(computed.sum()))
             for lo in range(0, bf.num_bf, batch):
                 # indices made on the device: copying them over each batch costs 7% on MPS
                 batch_idx = torch.arange(lo, min(lo + batch, bf.num_bf), device=self.device)
                 t_minus, t_plus, _, _ = lattice(batch_idx, magnitudes=False)
-                exact += (t_minus - t_plus).abs().square().sum(0).to(dtype)
+                overlap = (t_minus - t_plus).abs().square()
+                exact += (bf_weight[batch_idx, None] * overlap).sum(0).to(dtype)
             gram[computed] = exact
             mirror = inside & ~upper
             gram[mirror] = gram[(-rows[mirror]) % grid_shape[0], (-cols[mirror]) % grid_shape[1]]
