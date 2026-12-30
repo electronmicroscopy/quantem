@@ -297,6 +297,22 @@ class TestFourierEquivalence:
 
         assert _relative_error(halves[0] + halves[1], full) < 1e-4
 
+    def test_halfsets(self, fourier_montage):
+        """Halves by scan position average to the whole, and differ by the frames they leave out.
+        Halves by detector pixel are the images of the two checkerboard masks."""
+        _, montage = fourier_montage
+        kwargs = dict(deconvolution_kernel="obf", convolution_mode="fft", verbose=False)
+        full = montage.reconstruct(**kwargs).corrected_bf
+        first, second = montage._reconstruct_with_halfsets(**kwargs)
+        assert _relative_error((first + second) / 2, full) < 1e-4
+        assert _relative_error(first, second) > 1e-2
+        assert _relative_error(montage.reconstruct(**kwargs).corrected_bf, full) < 1e-6
+
+        mask = montage._make_checkerboard_bf_masks(montage.gpts, montage.bf_mask)[1]
+        expected = montage.reconstruct(bf_mask=mask, **kwargs).corrected_bf
+        halves = montage._reconstruct_with_halfsets(split="detector", **kwargs)
+        assert _relative_error(halves[1], expected) < 1e-6
+
     def test_icom_matches_the_fourier_class(self, fourier_montage):
         """iCoM has no compact real-space form, but the FFT route never truncates."""
         fourier, montage = fourier_montage

@@ -1850,7 +1850,7 @@ class DirectPtychography(DirectPtychographyBase):
         scan aliases into the image is common to both. Their Fourier ring correlation estimates
         the signal-to-noise ratio where dose is the limit. On a sparse scan, as in most X-ray
         ptychography, aliasing is the limit and it overestimates by orders of magnitude: split
-        the scan positions instead.
+        the scan positions instead, with ``DirectPtychographyMontage``'s method of this name.
 
         Returns
         -------

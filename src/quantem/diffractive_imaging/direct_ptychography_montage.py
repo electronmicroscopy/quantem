@@ -2916,6 +2916,53 @@ class DirectPtychographyMontage(DirectPtychographyBase):
 
         return self
 
+    def _reconstruct_with_halfsets(self, split="positions", verbose=False, **reconstruct_kwargs):
+        """Two images from halves of the data, whose ring correlation measures the noise.
+
+        Parameters
+        ----------
+        split : {"positions", "detector"}
+            ``"positions"`` takes every other scan position. The halves then share neither shot
+            noise nor what the scan aliases into the image, which is what limits a sparse scan.
+            ``"detector"`` takes the two colors of a checkerboard of bright-field pixels, as
+            :meth:`DirectPtychography._reconstruct_with_halfsets` does. Those see the same scan
+            positions, so only their shot noise is independent.
+        **reconstruct_kwargs
+            As for :meth:`reconstruct`.
+
+        Returns
+        -------
+        list of torch.Tensor
+            The two images, on the canvas and at the scale of the whole scan. Position halves
+            also share its Gram.
+        """
+        if split == "detector":
+            masks = self._make_checkerboard_bf_masks(self.gpts, self.bf_mask)
+            reconstruct_kwargs.pop("bf_mask", None)
+            return [
+                self.reconstruct(bf_mask=mask, verbose=verbose, **reconstruct_kwargs).corrected_bf
+                for mask in masks
+            ]
+        if split != "positions":
+            raise ValueError(f"`split` must be 'positions' or 'detector', got {split!r}")
+        if self.sparse_frames:
+            raise NotImplementedError("splitting the scan positions needs dense frames")
+
+        # the reconstruction is linear in the mean-subtracted frames, so a frame set to zero is
+        # one left out, and the canvas and the Gram stay those of the whole scan
+        whole = self._vbf_stack
+        halves = []
+        try:
+            for start in (0, 1):
+                weights = torch.zeros(self.num_positions, device=self.device, dtype=whole.dtype)
+                weights[start::2] = 1
+                self._vbf_stack = whole * (weights * self.num_positions / weights.sum())
+                self.reconstruct(verbose=verbose, **reconstruct_kwargs)
+                halves.append(self.corrected_bf)
+        finally:
+            self._vbf_stack = whole
+        return halves
+
     def _reconstruction_geometry(
         self,
         *,
