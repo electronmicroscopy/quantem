@@ -80,6 +80,9 @@ _CORRELATION_PATCH_FLOOR = 1e-6
 #: pixels per probe field of view a correlation patch holds beyond the canvas's Nyquist box,
 #: rounded up to an FFT size, rather than OBF's whole band; see `reconstruct`'s `patch_margin`
 _CORRELATION_PATCH_MARGIN = 4
+#: largest share of a measured probe's power, in the outermost canvas pixel of its field of view,
+#: for the correlation route to place frames as windows; see `_reconstruct_correlation`
+_CORRELATION_WINDOW_EDGE = 1e-3
 
 
 def _reflect(x: torch.Tensor) -> torch.Tensor:
@@ -3083,11 +3086,20 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         the end through a cubic spline, after refining it twice by zero-padding. The Gram is
         evaluated on that canvas's lattice exactly; see :meth:`_correlation_gram`.
 
-        Each frame then reaches the canvas in one of two ways. With ``m_r m_c`` at most 16, on
-        the lattice: every sub-lattice is correlated and the frame enters through its exact
+        Each frame then reaches the canvas in one of three ways. For a measured probe on an
+        unrotated detector, as a window. In real space a frame ``V`` contributes
+        ``2i Im[p*(r) W(r)]``, with ``p`` and ``W`` the transforms of ``psi`` and ``psi V``. A probe
+        sampled on the detector is confined to one field of view, so the product is too, and it
+        takes two FFTs per frame and mode, at ``4 reach + 1`` pixels per field of view or fewer
+        on a canvas that does not show the whole band. This is the X-ray case. The sub-pixel
+        part of a position moves the probe within its window, where the lattice below moves the
+        window's content across the canvas, so the two differ by what the probe holds at the
+        window's edge. A probe with more than ``_CORRELATION_WINDOW_EDGE`` of its power there
+        takes one of the other ways.
+
+        Otherwise, with ``m_r m_c`` at most 16, on the lattice: every sub-lattice is correlated and the frame enters through its exact
         plane wave ``exp(-2 pi i q . r_R)``, at ``2M + m^2`` padded detector FFTs per frame for
-        ``M`` modes. Nothing is approximated but the final reading. This is the X-ray case,
-        where a few fields of view span the scan. With more, as a patch: in real space a frame
+        ``M`` modes. Nothing is approximated but the final reading. With more, as a patch: in real space a frame
         contributes the probe times its own back-transformed wave, which the probe confines
         mostly to a window of two fields of view about the position. It is evaluated there from
         two sub-lattices per axis, shifted by the sub-pixel part of the position in Fourier
@@ -3140,6 +3152,24 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         layout, gram, canvas_lags = setup["layout"], setup["gram"], setup["canvas_lags"]
         multiples, inner_shape, grid_step = layout["multiples"], layout["shape"], layout["step"]
         on_lattice = layout["placement"] == "lattice"
+
+        if layout["placement"] == "window":
+            _, modes = refined_modes((1, 1))
+            numerator, bf_weights = self._window_numerator(bf, modes, layout)
+            if int(np.prod(multiples)) > 1:
+                numerator = torch.where(gram > _CORRELATION_PATCH_FLOOR * gram.max(), numerator, 0)
+            return self._correlation_image(
+                numerator,
+                gram,
+                bf,
+                bf_weights,
+                kernel,
+                obj_type,
+                ridge,
+                layout,
+                canvas_shape,
+                upsampled,
+            )
 
         if on_lattice:
             sub, grid_shape, lags = multiples, inner_shape, canvas_lags
@@ -3251,8 +3281,38 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             numerator = torch.fft.fft2(torch.view_as_complex(canvas.view(*inner_shape, 2)))
             del canvas
             numerator = torch.where(gram > _CORRELATION_PATCH_FLOOR * gram.max(), numerator, 0)
+        return self._correlation_image(
+            numerator,
+            gram,
+            bf,
+            bf_weights,
+            kernel,
+            obj_type,
+            ridge,
+            layout,
+            canvas_shape,
+            upsampled,
+        )
 
-        sums = {"gram": gram.to(complex_dtype)[..., None, None], "numerator": numerator[..., None]}
+    def _correlation_image(
+        self,
+        numerator,
+        gram,
+        bf,
+        bf_weights,
+        kernel,
+        obj_type,
+        ridge,
+        layout,
+        canvas_shape,
+        upsampled,
+    ):
+        """``(obj, bf_weights)`` from the summed numerator, on the requested canvas."""
+        grid_step = layout["step"]
+        sums = {
+            "gram": gram.to(numerator.dtype)[..., None, None],
+            "numerator": numerator[..., None],
+        }
         channel_ctx = {"kernel": kernel, "bf": bf, "bf_weights": bf_weights}
         phase_q, _ = self._fourier_channels(channel_ctx, sums, 1, obj_type, ridge, None, None)
         obj = torch.fft.ifft2(phase_q).real
@@ -3267,6 +3327,88 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             obj = obj * float(np.prod(upsampled) / np.prod(grid_step))
             obj = obj - obj.mean()
         return obj, bf_weights
+
+    def _window_numerator(self, bf, modes, layout):
+        """``sum_k c_k*(q) V(k, q)`` on the canvas's lattice, a window per frame, and its weight.
+
+        The pupil sits at the corner of each window rather than around it. That leaves the same
+        phase ramp on ``p`` and on ``W``, which cancels in ``p* W``.
+        """
+        real_dtype, complex_dtype = modes.real.dtype, modes.dtype
+        # of the probe as sampled, which ends at its support: a refined one has sinc tails past it
+        reach = self._correlation_reach(bf, modes, (1, 1))
+        per_fov, grid_shape = np.asarray(layout["per_fov"]), layout["shape"]
+        # what the product holds past the canvas's own band may fold, short of that band
+        held = np.minimum(4 * reach + 1, 2 * reach + per_fov // 2 + 1)
+        window = np.asarray([smooth_fft_size(int(n)) for n in held])
+        window = np.where(per_fov >= held, np.minimum(window, per_fov), window)
+        n_rows, n_cols = (int(v) for v in window)
+        shape = tuple(int(v) for v in layout["multiples"] * window)
+
+        # the pupil's box, k = 0 at its middle
+        index = [torch.as_tensor(signed_index(int(n)), device=self.device) for n in self.gpts]
+        rows, cols = (
+            torch.arange(-int(r), int(r) + 1, device=self.device, dtype=real_dtype) for r in reach
+        )
+        bf_rows = index[0][bf.bf_inds_i] + int(reach[0])
+        bf_cols = index[1][bf.bf_inds_j] + int(reach[1])
+        # filled by index: an even detector has no pixel at +n / 2, which the box holds
+        psi = torch.zeros(
+            (modes.shape[0], len(rows), len(cols)), device=self.device, dtype=complex_dtype
+        )
+        in_rows, in_cols = (i.abs() <= int(r) for i, r in zip(index, reach))
+        psi[:, (index[0][in_rows] + int(reach[0]))[:, None], index[1][in_cols] + int(reach[1])] = (
+            modes[:, in_rows][:, :, in_cols]
+        )
+        bf_weights = psi.abs().square().sum(0)[bf_rows, bf_cols].sum()
+
+        centers = layout["positions"] * (window / per_fov)
+        corners = np.round(centers).astype(np.int64) - window // 2
+        offsets = torch.as_tensor(centers - corners, device=self.device, dtype=real_dtype)
+        corners = corners.tolist()
+        values = self._vbf_stack[bf.vbf_index_mapping]
+        canvas = torch.zeros(shape, device=self.device, dtype=real_dtype)
+        row_steps = torch.arange(n_rows, device=self.device)
+        col_steps = torch.arange(n_cols, device=self.device)
+
+        def to_real_space(spectra):
+            # the rows past the pupil are empty, so they are not transformed
+            partial = torch.fft.ifft(spectra, n=n_cols, dim=-1)
+            return torch.fft.ifft(partial, n=n_rows, dim=-2)
+
+        batch = max(1, _DEFAULT_POINTS_PER_BATCH * 2 // (n_rows * n_cols))
+        for lo in range(0, int(values.shape[1]), batch):
+            chosen = slice(lo, lo + batch)
+            ramp_rows = torch.exp(-2j * math.pi / n_rows * rows * offsets[chosen, 0, None])
+            ramp_cols = torch.exp(-2j * math.pi / n_cols * cols * offsets[chosen, 1, None])
+            ramp = (ramp_rows[:, :, None] * ramp_cols[:, None, :]).to(complex_dtype)
+            frames = torch.zeros_like(ramp.real)
+            frames[:, bf_rows, bf_cols] = values[:, chosen].T.to(real_dtype)
+            patches = 0
+            for mode in psi:
+                shifted = mode * ramp
+                p, w = to_real_space(shifted), to_real_space(shifted * frames)
+                patches = patches + (p.real * w.imag - p.imag * w.real)
+            for patch, (i, j) in zip(patches, corners[chosen]):
+                if 0 <= i <= shape[0] - n_rows and 0 <= j <= shape[1] - n_cols:
+                    canvas[i : i + n_rows, j : j + n_cols] += patch
+                else:  # wrapped around the canvas, as every other route wraps it
+                    wrapped = (i + row_steps) % shape[0], (j + col_steps) % shape[1]
+                    canvas[wrapped[0][:, None], wrapped[1]] += patch
+
+        numerator = 2j * n_rows * n_cols * torch.fft.fft2(canvas)
+        if shape != tuple(grid_shape):
+            # cut to the canvas's band, or zero beyond the window's
+            rows, cols = (
+                torch.as_tensor(signed_index(int(n)), device=self.device) for n in grid_shape
+            )
+            held = [i.abs() <= size // 2 for i, size in zip((rows, cols), shape)]
+            whole = torch.zeros(tuple(grid_shape), device=self.device, dtype=numerator.dtype)
+            whole[held[0][:, None] & held[1]] = numerator[
+                (rows[held[0]] % shape[0])[:, None], cols[held[1]] % shape[1]
+            ].reshape(-1)
+            numerator = whole
+        return numerator, bf_weights
 
     def _correlation_setup(
         self,
@@ -3329,6 +3471,15 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             canvas_shape, upsampled, fov, reach, fields, rotation_angle, coords_base, patch_margin
         )
         multiples, inner_shape, grid_step = layout["multiples"], layout["shape"], layout["step"]
+        turns = float(rotation_angle) / 360.0
+        if probe.array is not None and abs(turns - round(turns)) < 1e-9:
+            # on a canvas of one periodic field of view nothing is cut at the window's edge
+            whole = int(np.prod(multiples)) == 1
+            if (
+                whole
+                or self._probe_edge_power(refined_modes((1, 1))[1]) < _CORRELATION_WINDOW_EDGE
+            ):
+                layout["placement"] = "window"
 
         # the Gram on the canvas's own lattice, exactly
         key = self._correlation_gram_key(
@@ -3374,6 +3525,11 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             canvas_lags=canvas_lags,
         )
 
+    def _probe_edge_power(self, modes) -> float:
+        """The share of the probe's power in the outermost detector-sampled pixel of its window."""
+        power = torch.fft.fftshift(torch.fft.ifft2(modes), dim=(-2, -1)).abs().square().sum(0)
+        return 1 - float(power[1:-1, 1:-1].sum() / power.sum())
+
     def _correlation_reach(self, bf, modes, sub):
         """``(2,)`` detector pixels from ``k = 0`` to the edge of the probe or bright field, per axis."""
         support = _probe_support(modes)
@@ -3403,7 +3559,8 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         ``multiples`` probe fields of view per axis span the canvas the frames land on, of
         ``shape`` pixels ``step`` wide, ``per_fov`` to a field of view, with the positions in
         its pixels. ``placement`` is ``"lattice"`` for at most
-        ``_CORRELATION_LATTICE_SUBLATTICES`` sub-lattices, else ``"patch"``. When that canvas
+        ``_CORRELATION_LATTICE_SUBLATTICES`` sub-lattices, else ``"patch"``; ``_correlation_setup``
+        turns either into ``"window"`` for a measured probe. When that canvas
         is the requested one, unrotated, ``rotation`` is ``None`` and it is periodic in the scan
         as the FFT route's is. Otherwise it covers the requested canvas turned into the detector
         frame, centred, with room per side for half a probe field of view, or half a patch's

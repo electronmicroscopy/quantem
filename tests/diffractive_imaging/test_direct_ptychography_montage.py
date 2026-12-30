@@ -19,6 +19,7 @@ from quantem.diffractive_imaging import (
     DirectPtychographyMontage,
     OptimizationParameter,
 )
+from quantem.diffractive_imaging import direct_ptychography_montage as montage_module
 from quantem.diffractive_imaging.complex_probe import FourierProbe, spatial_frequencies
 from quantem.diffractive_imaging.direct_ptycho_utils import (
     allocate_splat_buffers,
@@ -2790,6 +2791,35 @@ class TestCorrelation:
             # the products run in float32 on weights built in float64 (`_correlation_products`),
             # which leaves 3e-6 on this weak object; a wrong sub-lattice, sign or lag is O(1)
             assert _relative_error(products, spectra) < 1e-5, name
+
+    def test_a_measured_probe_places_windows(self, mixed_pair, monkeypatch):
+        """On a canvas of three fields of view per axis a two-mode array probe's frames are placed
+        as windows, on a finer grid than the canvas's that its band is cut from. The lattice places
+        them exactly, but for what the probe holds at the edge of its field of view, 3e-4 of its
+        power here."""
+        montage = mixed_pair[1]
+        fov = 16.0
+        kwargs = dict(
+            deconvolution_kernel="obf",
+            convolution_mode="correlation",
+            compute_variance=False,
+            obj_fov=(3 * fov, 3 * fov),
+            obj_origin=(-fov, -fov),
+            verbose=False,
+        )
+        placed = []
+        numerator = DirectPtychographyMontage._window_numerator
+        monkeypatch.setattr(
+            DirectPtychographyMontage,
+            "_window_numerator",
+            lambda self, *a: placed.append(1) or numerator(self, *a),
+        )
+        windows = to_numpy(montage.reconstruct(**kwargs).obj)[64:128, 64:128]
+        monkeypatch.setattr(montage_module, "_CORRELATION_WINDOW_EDGE", 0.0)
+        lattice = to_numpy(montage.reconstruct(**kwargs).obj)[64:128, 64:128]
+        assert len(placed) == 1
+        error = np.sqrt(np.mean((windows - lattice) ** 2) / np.mean(lattice**2))
+        assert error < 5e-3
 
     def test_a_patch_holds_the_canvas_band(self, coarse_montage):
         """On a scan four times coarser than the fixture's, a patch holds only the band the
