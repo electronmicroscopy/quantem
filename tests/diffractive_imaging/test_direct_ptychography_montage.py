@@ -2722,6 +2722,13 @@ class TestCorrelation:
             if name == "two-mode array probe":
                 assert _relative_error(weighted, obj) > 1e-2, name
 
+            # these smooth probes' cross term reaches most of the way to the support radius, so a
+            # tolerance keeps it, up to its last few parts in a thousand of the Gram
+            gram = montage._correlation_gram_cache["gram"]
+            montage.precompute_gram(gram_weighting="inverse_intensity", gram_tolerance=3e-3)
+            truncated = montage._correlation_gram_cache["gram"]
+            assert 0 < float((truncated - gram).norm() / gram.norm()) < 3e-3, name
+
     def test_a_rotated_detector(self, complex_pair):
         """The canvas leaves a probe field of view empty around the scan, so that neither
         route's boundary reaches the scanned region. Turned by 90 degrees the detector-aligned

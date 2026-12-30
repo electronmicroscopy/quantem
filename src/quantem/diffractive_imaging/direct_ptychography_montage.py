@@ -68,6 +68,8 @@ _DEFAULT_POINTS_PER_BATCH = 4_194_304
 #: route's Gram, measured fastest at four million on CPU and MPS (one pixel per batch is three to
 #: four times slower)
 _GRAM_POINTS_PER_BATCH = 4_194_304
+#: rings of ``|q|``, out to the probe's radius, that `gram_tolerance` tests the cross term in
+_GRAM_RINGS = 24
 #: canvas sub-lattices, fields of view along rows times along columns, up to which the
 #: correlation route places each frame on the whole canvas in Fourier space, exactly. Beyond
 #: it a frame's patch is cheaper: on a defocused electron probe at 16 the two cost about the same
@@ -1984,6 +1986,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         noise_variance=None,
         slice_mode="sectioned",
         gram_weighting="uniform",
+        gram_tolerance=0.0,
     ):
         """
         Accumulate the canvas and apply the post-hoc Fourier filters.
@@ -2200,6 +2203,14 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             are normalized by their mean, so a pixel's shot noise has variance ``1 / |psi(k)|^2``.
             The two are the same for a flat aperture, and differ for a measured X-ray probe,
             whose intensity varies severalfold. Several columns are always weighted.
+        gram_tolerance : float
+            Where ``convolution_mode="correlation"`` stops summing the Gram's cross term, which
+            is most of the Gram's cost. It is summed in rings outwards from ``q = 0``, until in
+            two rings in a row its rms is below this fraction of the other terms', and dropped
+            beyond. ``0``, the default, sums all of it. The phases of a structured probe average
+            it out within a few detector pixels: at ``3e-3`` the Gram of a structured X-ray zone
+            plate takes a small fraction of the time, and the image moves by 1e-4 of its rms. A
+            smooth probe needs most of it, and keeps it.
 
         Returns
         -------
@@ -2329,6 +2340,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
                 probe_oversample=probe_oversample,
                 patch_margin=patch_margin,
                 weighted=weighted,
+                gram_tolerance=gram_tolerance,
             )
             self._canvas_shape = canvas_shape
             self._canvas_origin_px = canvas_origin
@@ -2968,6 +2980,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         probe_oversample=8,
         patch_margin=_CORRELATION_PATCH_MARGIN,
         gram_weighting="uniform",
+        gram_tolerance=0.0,
     ):
         """Build the Gram ``reconstruct(convolution_mode="correlation")`` needs, and cache it.
 
@@ -2981,7 +2994,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
 
         Parameters
         ----------
-        upsampling_factor, obj_origin, obj_fov, bf_mask, override_aberration_coefs, override_rotation_angle, boundary, pad_px, probe_oversample, patch_margin, gram_weighting
+        upsampling_factor, obj_origin, obj_fov, bf_mask, override_aberration_coefs, override_rotation_angle, boundary, pad_px, probe_oversample, patch_margin, gram_weighting, gram_tolerance
             As for :meth:`reconstruct`.
 
         Returns
@@ -3013,6 +3026,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             probe_oversample=probe_oversample,
             patch_margin=patch_margin,
             weighted=self._weights_the_gram(gram_weighting),
+            gram_tolerance=gram_tolerance,
         )
         return self
 
@@ -3047,6 +3061,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         probe_oversample,
         patch_margin=_CORRELATION_PATCH_MARGIN,
         weighted=False,
+        gram_tolerance=0.0,
     ):
         """``(obj, bf_weights)`` for OBF, summed over scan positions rather than detector pixels.
 
@@ -3117,6 +3132,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             probe_oversample=probe_oversample,
             patch_margin=patch_margin,
             weighted=weighted,
+            gram_tolerance=gram_tolerance,
         )
         refined_modes = setup.pop("refined_modes")
         real_dtype, complex_dtype = setup["real_dtype"], setup["complex_dtype"]
@@ -3265,6 +3281,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         probe_oversample,
         patch_margin=_CORRELATION_PATCH_MARGIN,
         weighted=False,
+        gram_tolerance=0.0,
     ):
         """The probe, the canvas layout and the Gram the correlation route works with.
 
@@ -3315,7 +3332,13 @@ class DirectPtychographyMontage(DirectPtychographyBase):
 
         # the Gram on the canvas's own lattice, exactly
         key = self._correlation_gram_key(
-            aberration_coefs, rotation_angle, inner_shape, grid_step, probe_oversample, weighted
+            aberration_coefs,
+            rotation_angle,
+            inner_shape,
+            grid_step,
+            probe_oversample,
+            weighted,
+            gram_tolerance,
         )
         gram = self._cached_correlation_gram(key, bf)
         canvas_lags = tuple(int(n) // 2 // int(m) + 1 for n, m in zip(inner_shape, multiples))
@@ -3323,7 +3346,14 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             gram_refined, gram_modes = refined_modes(multiples)
             operands = self._lattice_operands(gram_modes, multiples, inner_shape, canvas_lags)
             gram = self._correlation_gram(
-                bf, gram_refined, operands, inner_shape, grid_step, real_dtype, weighted
+                bf,
+                gram_refined,
+                operands,
+                inner_shape,
+                grid_step,
+                real_dtype,
+                weighted,
+                gram_tolerance,
             )
             self._correlation_gram_cache = {
                 "key": key,
@@ -3677,7 +3707,14 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         return out
 
     def _correlation_gram_key(
-        self, aberration_coefs, rotation_angle, grid_shape, grid_step, probe_oversample, weighted
+        self,
+        aberration_coefs,
+        rotation_angle,
+        grid_shape,
+        grid_step,
+        probe_oversample,
+        weighted,
+        gram_tolerance,
     ):
         return (
             self.fourier_probe,
@@ -3691,6 +3728,7 @@ class DirectPtychographyMontage(DirectPtychographyBase):
             int(probe_oversample),
             str(self.device),
             bool(weighted),
+            float(gram_tolerance),
         )
 
     def _cached_correlation_gram(self, key, bf):
@@ -3709,12 +3747,22 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         return None
 
     def _correlation_gram(
-        self, bf, refined, operands, grid_shape, grid_step, dtype, weighted=False
+        self,
+        bf,
+        refined,
+        operands,
+        grid_shape,
+        grid_step,
+        dtype,
+        weighted=False,
+        tolerance=0.0,
     ):
         """``sum_k |c_k(q)|^2`` on a grid whose lattice the sub-lattices of ``operands`` cover.
 
         With ``weighted`` each pixel's term is divided by ``|psi(k)|^2``, relative to the
-        brightest pixel, as the FFT route's ``residual_gram`` is.
+        brightest pixel, as the FFT route's ``residual_gram`` is. With a ``tolerance`` the cross
+        term below is summed in rings of ``|q|``, and dropped past two in a row where its rms is
+        less than that fraction of the other two terms'.
 
         ``|c|^2 = |t-|^2 + |t+|^2 - 2 Re(t- t+*)``. The first two terms summed over ``k`` are
         autocorrelations of ``psi_m psi_n*``, one FFT pair each. The cross term
@@ -3781,27 +3829,45 @@ class DirectPtychographyMontage(DirectPtychographyBase):
         qy = cols.to(dtype) / (grid_shape[1] * float(grid_step[1]))
         inside = torch.hypot(qx, qy) <= radius * (1 + 1e-6)
         upper = (rows >= 0) | (rows == -(grid_shape[0] // 2)) | (cols == -(grid_shape[1] // 2))
-        computed = inside & upper
-        if bool(computed.any()):
-            lattice = LatticeOverlap(
-                refined.to(self.device),
-                kxa[bf.bf_inds_i, bf.bf_inds_j],
-                kya[bf.bf_inds_i, bf.bf_inds_j],
-                qx[computed],
-                qy[computed],
-            )
+        computed = (inside & upper).nonzero()
+        if len(computed):
             bf_weight = weight[
                 signed_rows[bf.bf_inds_i] % padded[0], signed_cols[bf.bf_inds_j] % padded[1]
             ]
-            exact = torch.zeros(int(computed.sum()), device=self.device, dtype=dtype)
-            batch = max(1, _GRAM_POINTS_PER_BATCH // int(computed.sum()))
-            for lo in range(0, bf.num_bf, batch):
-                # indices made on the device: copying them over each batch costs 7% on MPS
-                batch_idx = torch.arange(lo, min(lo + batch, bf.num_bf), device=self.device)
-                t_minus, t_plus, _, _ = lattice(batch_idx, magnitudes=False)
-                overlap = (t_minus - t_plus).abs().square()
-                exact += (bf_weight[batch_idx, None] * overlap).sum(0).to(dtype)
-            gram[computed] = exact
+            rings = [computed]
+            if tolerance > 0:
+                distance = torch.hypot(qx, qy)[computed[:, 0], computed[:, 1]]
+                order = distance.argsort()
+                edges = torch.linspace(0, radius, _GRAM_RINGS + 1, device=self.device)[1:-1]
+                splits = torch.searchsorted(distance[order], edges.to(distance.dtype))
+                rings = computed[order].tensor_split(splits.cpu())
+            quiet = 0
+            for ring in rings:
+                if not len(ring):
+                    continue
+                points = ring[:, 0], ring[:, 1]
+                lattice = LatticeOverlap(
+                    refined.to(self.device),
+                    kxa[bf.bf_inds_i, bf.bf_inds_j],
+                    kya[bf.bf_inds_i, bf.bf_inds_j],
+                    qx[points],
+                    qy[points],
+                )
+                exact = torch.zeros(len(ring), device=self.device, dtype=dtype)
+                batch = max(1, _GRAM_POINTS_PER_BATCH // len(ring))
+                for lo in range(0, bf.num_bf, batch):
+                    # indices made on the device: copying them over each batch costs 7% on MPS
+                    batch_idx = torch.arange(lo, min(lo + batch, bf.num_bf), device=self.device)
+                    t_minus, t_plus, _, _ = lattice(batch_idx, magnitudes=False)
+                    overlap = (t_minus - t_plus).abs().square()
+                    exact += (bf_weight[batch_idx, None] * overlap).sum(0).to(dtype)
+                others = gram[points]
+                gram[points] = exact
+                if tolerance > 0:
+                    small = (others - exact).norm() < tolerance * others.norm()
+                    quiet = quiet + 1 if bool(small) else 0
+                    if quiet == 2:
+                        break
             mirror = inside & ~upper
             gram[mirror] = gram[(-rows[mirror]) % grid_shape[0], (-cols[mirror]) % grid_shape[1]]
         return gram
