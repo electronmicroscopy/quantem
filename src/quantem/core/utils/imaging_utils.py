@@ -658,9 +658,12 @@ def compute_spectral_snr_from_halfsets(
 
     SSNR(q) = sqrt(signal_power / noise_power)
 
-    where:
+    where, averaged over each ring:
     - signal_power = (|symmetric|² - |antisymmetric|²)₊
     - noise_power = |antisymmetric|²
+
+    The difference is clipped at zero after the average. Clipped per pixel, it would keep only
+    the positive excursions of the noise, and report a signal where there is none.
 
     Parameters
     ----------
@@ -690,9 +693,8 @@ def compute_spectral_snr_from_halfsets(
     antisymmetric = (F1 - F2) / 2
 
     # Power spectra
-    noise_power = antisymmetric.abs()
-    total_power = symmetric.abs()
-    signal_power = (total_power - noise_power).clamp_min(0)
+    noise_power = antisymmetric.abs().square()
+    signal_power = symmetric.abs().square() - noise_power
 
     device = F1.device
     nx, ny = F1.shape
@@ -726,7 +728,9 @@ def compute_spectral_snr_from_halfsets(
         inds_f + 1, weights=noise * w1, minlength=num_bins
     )
 
-    ssnr = torch.sqrt(signal_b / noise_b.clamp_min(epsilon)) / (math.sqrt(total_dose) / 2)
+    ssnr = torch.sqrt(signal_b.clamp_min(0) / noise_b.clamp_min(epsilon)) / (
+        math.sqrt(total_dose) / 2
+    )
 
     k_bins = torch.arange(num_bins, device=device, dtype=torch.float32) * bin_size
     valid = k_bins <= kx.abs().max()

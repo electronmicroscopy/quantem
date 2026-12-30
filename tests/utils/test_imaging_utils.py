@@ -3,6 +3,7 @@ import pytest
 from scipy.ndimage import fourier_shift, gaussian_filter
 
 from quantem.core.utils.imaging_utils import (
+    compute_spectral_snr_from_halfsets,
     cross_correlation_shift,
     cross_correlation_shift_torch,
     dft_upsample,
@@ -98,3 +99,20 @@ class TestCrossCorrelationShift:
         )
 
         assert np.corrcoef(realigned.ravel(), image.ravel())[0, 1] > 0.999
+
+
+class TestSpectralSnr:
+    @pytest.mark.parametrize("snr", [0.3, 1.0, 10.0])
+    def test_recovers_a_known_ratio(self, snr):
+        """A white signal in white noise, whose amplitude ratio is ``snr`` for both halves
+        together. A power ratio, or moduli that are not squared, only agree with it at 1, and
+        noise clipped per pixel reads as signal at 0.3."""
+        import torch
+
+        generator = torch.Generator().manual_seed(0)
+        signal, *noise = (torch.randn(256, 256, generator=generator) for _ in range(3))
+        halves = [signal + 2**0.5 / snr * n for n in noise]
+        # a dose of 4 is a normalization of 1
+        _, measured = compute_spectral_snr_from_halfsets(halves, (1.0, 1.0), total_dose=4.0)
+
+        assert float(measured[20:100].mean()) == pytest.approx(snr, rel=0.1)
